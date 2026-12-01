@@ -633,6 +633,7 @@ using Wobble.Platform;
 namespace QuaverAndroid
 {
     [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true, LaunchMode = LaunchMode.SingleInstance,
+        Theme = "@android:style/Theme.Material.NoActionBar.Fullscreen",
         ScreenOrientation = ScreenOrientation.SensorLandscape,
         ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize)]
     public class MainActivity : AndroidGameActivity, global::Android.Hardware.Input.InputManager.IInputDeviceListener
@@ -652,15 +653,7 @@ namespace QuaverAndroid
         {
             base.OnCreate(bundle);
             Window?.AddFlags(WindowManagerFlags.KeepScreenOn | WindowManagerFlags.Fullscreen);
-            if (Build.VERSION.SdkInt >= BuildVersionCodes.P && Window != null)
-            {
-                var lp = Window.Attributes;
-                if (lp != null)
-                {
-                    lp.LayoutInDisplayCutoutMode = LayoutInDisplayCutoutMode.ShortEdges;
-                    Window.Attributes = lp;
-                }
-            }
+            ApplyImmersiveBlackWindow();
 
             var dataDir = FilesDir.AbsolutePath;
             Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
@@ -700,6 +693,7 @@ namespace QuaverAndroid
                 GravityFlags.Top | GravityFlags.Right));
 
             SetContentView(_rootFrame);
+            ApplyImmersiveBlackWindow();
             UpdateSafeAreaInsets();
             _handler = new Handler(Looper.MainLooper);
             InitAndroidGamepadListener(); 
@@ -743,9 +737,64 @@ namespace QuaverAndroid
             }
         }
 
+        private void ApplyImmersiveBlackWindow()
+        {
+            try
+            {
+                if (Window == null)
+                    return;
+
+                Window.SetBackgroundDrawable(new global::Android.Graphics.Drawables.ColorDrawable(global::Android.Graphics.Color.Black));
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.Lollipop)
+                {
+                    Window.AddFlags(WindowManagerFlags.DrawsSystemBarBackgrounds);
+                    Window.SetStatusBarColor(global::Android.Graphics.Color.Black);
+                    Window.SetNavigationBarColor(global::Android.Graphics.Color.Black);
+                }
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.P)
+                {
+                    var lp = Window.Attributes;
+                    if (lp != null)
+                    {
+                        lp.LayoutInDisplayCutoutMode = LayoutInDisplayCutoutMode.ShortEdges;
+                        Window.Attributes = lp;
+                    }
+                }
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.R)
+                {
+                    Window.SetDecorFitsSystemWindows(false);
+                    var controller = Window.InsetsController;
+                    if (controller != null)
+                    {
+                        controller.Hide(WindowInsets.Type.SystemBars());
+                        controller.SystemBarsBehavior = (int)WindowInsetsControllerBehavior.ShowTransientBarsBySwipe;
+                    }
+                }
+                else
+                {
+#pragma warning disable CS0618
+                    if (Window.DecorView != null)
+                    {
+                        Window.DecorView.SystemUiVisibility = (StatusBarVisibility)(
+                            SystemUiFlags.LayoutStable |
+                            SystemUiFlags.LayoutHideNavigation |
+                            SystemUiFlags.LayoutFullscreen |
+                            SystemUiFlags.HideNavigation |
+                            SystemUiFlags.Fullscreen |
+                            SystemUiFlags.ImmersiveSticky);
+                    }
+#pragma warning restore CS0618
+                }
+            }
+            catch
+            {
+            }
+        }
+
         public override void OnAttachedToWindow()
         {
             base.OnAttachedToWindow();
+            ApplyImmersiveBlackWindow();
             UpdateSafeAreaInsets();
         }
 
@@ -753,7 +802,10 @@ namespace QuaverAndroid
         {
             base.OnWindowFocusChanged(hasFocus);
             if (hasFocus)
+            {
+                ApplyImmersiveBlackWindow();
                 UpdateSafeAreaInsets();
+            }
         }
 
         private void InitHaptics()
@@ -7078,3 +7130,551 @@ if qg_cs.is_file():
         assert old_qg_upd in qgt, "QuaverGame Update anchor missing"
         qgt = qgt.replace(old_qg_upd, new_qg_upd, 1)
         qg_cs.write_text(qgt, encoding="utf-8")
+
+# 25) QuaverScreenManager (dispatch NewScreen en hilo GL + trazas + recuperacion), SelectMapPreviewContainer y TaskHandler
+qsm_cs = root / "Quaver.Shared" / "Screens" / "QuaverScreenManager.cs"
+if qsm_cs.is_file():
+    qsmt = qsm_cs.read_text(encoding="utf-8-sig")
+    if "ScreenLoad GL-dispatch" not in qsmt:
+        qsmt = qsmt.replace(
+            "using System.Threading;",
+            "using System.Runtime.ExceptionServices;\nusing System.Threading;",
+            1,
+        )
+        old_load_screen = """        private static QuaverScreen LoadScreen(ScreenChangeRequest request, CancellationToken token)
+        {
+            Transitioner.FadeIn(request.ForegroundKeys);
+            // Wait for the transitioner to fully fade to black.
+            var waitStarted = Environment.TickCount64;
+            while (Transitioner.IsAnimating &&
+                   Environment.TickCount64 - waitStarted < TransitionWaitTimeout)
+                Thread.Sleep(16);
+
+            if (Transitioner.IsAnimating)
+                Logger.Warning("Screen transition fade-in timed out; forcing the screen switch and recovery fade.",
+                    LogType.Runtime);
+
+            var screen = request.NewScreen();
+
+            if (token.IsCancellationRequested)
+            {
+                // A newer screen change came in while this was still loading. Destroy the screen we
+                // just built so it doesn't leak input scopes or event subscriptions.
+                Logger.Important(
+                    $"Screen `{screen.Type}` (version: {request.Version}) was cancelled mid-load, destroying it.",
+                    LogType.Runtime);
+                var game = (QuaverGame)GameBase.Game;
+                game.ScheduleRenderTargetDraw(() => screen.Destroy());
+                token.ThrowIfCancellationRequested();
+            }
+
+            Logger.Important($"Screen `{screen.Type}` (version: {request.Version}) has been loaded proceeding to switch.", LogType.Runtime);
+            return screen;
+        }"""
+        new_load_screen = """        private static QuaverScreen LoadScreen(ScreenChangeRequest request, CancellationToken token)
+        {
+            global::Wobble.Logging.AndroidDiagnostics.Trace("ScreenLoad start v=" + request.Version);
+            Transitioner.FadeIn(request.ForegroundKeys);
+            // Wait for the transitioner to fully fade to black.
+            var waitStarted = Environment.TickCount64;
+            while (Transitioner.IsAnimating &&
+                   Environment.TickCount64 - waitStarted < TransitionWaitTimeout)
+                Thread.Sleep(16);
+
+            if (Transitioner.IsAnimating)
+                Logger.Warning("Screen transition fade-in timed out; forcing the screen switch and recovery fade.",
+                    LogType.Runtime);
+
+            QuaverScreen? screen = null;
+            try
+            {
+                var game = GameBase.Game as QuaverGame;
+                if (global::System.OperatingSystem.IsAndroid() && game != null &&
+                    Thread.CurrentThread.ManagedThreadId != game.MainThreadId)
+                {
+                    global::Wobble.Logging.AndroidDiagnostics.Trace("ScreenLoad GL-dispatch v=" + request.Version);
+                    Exception? captured = null;
+                    var done = new ManualResetEventSlim(false);
+                    game.ScheduleRenderTargetDraw(() =>
+                    {
+                        try
+                        {
+                            if (!token.IsCancellationRequested)
+                                screen = request.NewScreen();
+                        }
+                        catch (Exception ex)
+                        {
+                            captured = ex;
+                        }
+                        finally
+                        {
+                            try { done.Set(); } catch (ObjectDisposedException) { }
+                        }
+                    });
+
+                    while (!done.Wait(25))
+                    {
+                        if (token.IsCancellationRequested)
+                            break;
+                    }
+
+                    if (done.IsSet)
+                        done.Dispose();
+
+                    if (captured != null)
+                        ExceptionDispatchInfo.Capture(captured).Throw();
+
+                    if (screen == null && token.IsCancellationRequested)
+                        token.ThrowIfCancellationRequested();
+                }
+                else
+                {
+                    screen = request.NewScreen();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                global::Wobble.Logging.AndroidDiagnostics.Trace("ScreenLoad ERROR: " + ex);
+                Logger.Error(ex, LogType.Runtime);
+                var g = GameBase.Game as QuaverGame;
+                g?.ScheduleRenderTargetDraw(() =>
+                {
+                    try { Transitioner.FadeOut(); } catch { }
+                    Button.IsGloballyClickable = true;
+                    try
+                    {
+                        if (g.CurrentScreen != null)
+                            g.CurrentScreen.Exiting = false;
+                    }
+                    catch { }
+                    try
+                    {
+                        global::Quaver.Shared.Graphics.Notifications.NotificationManager.Show(
+                            global::Quaver.Shared.Graphics.Notifications.NotificationLevel.Error,
+                            "Error al abrir seccion: " + ex.GetType().Name + ": " + ex.Message);
+                    }
+                    catch { }
+                });
+                throw new OperationCanceledException(token);
+            }
+
+            if (screen == null)
+                throw new InvalidOperationException("NewScreen returned null.");
+
+            if (token.IsCancellationRequested)
+            {
+                // A newer screen change came in while this was still loading. Destroy the screen we
+                // just built so it doesn't leak input scopes or event subscriptions.
+                Logger.Important(
+                    $"Screen `{screen.Type}` (version: {request.Version}) was cancelled mid-load, destroying it.",
+                    LogType.Runtime);
+                var game = (QuaverGame)GameBase.Game;
+                game.ScheduleRenderTargetDraw(() => screen.Destroy());
+                token.ThrowIfCancellationRequested();
+            }
+
+            global::Wobble.Logging.AndroidDiagnostics.Trace("ScreenLoad ok: " + screen.Type);
+            Logger.Important($"Screen `{screen.Type}` (version: {request.Version}) has been loaded proceeding to switch.", LogType.Runtime);
+            return screen;
+        }"""
+        assert old_load_screen in qsmt, "QuaverScreenManager LoadScreen anchor missing"
+        qsmt = qsmt.replace(old_load_screen, new_load_screen, 1)
+
+        old_cs_finally = """            finally
+            {
+                // The screen is fully covered at this point, so starting the fade immediately"""
+        new_cs_finally = """            catch (Exception ex)
+            {
+                global::Wobble.Logging.AndroidDiagnostics.Trace("ChangeScreen ERROR: " + ex);
+                Logger.Error(ex, LogType.Runtime);
+                try
+                {
+                    if (game.CurrentScreen != null)
+                        game.CurrentScreen.Exiting = false;
+                }
+                catch { }
+                try
+                {
+                    global::Quaver.Shared.Graphics.Notifications.NotificationManager.Show(
+                        global::Quaver.Shared.Graphics.Notifications.NotificationLevel.Error,
+                        "Error al cambiar pantalla: " + ex.GetType().Name + ": " + ex.Message);
+                }
+                catch { }
+            }
+            finally
+            {
+                // The screen is fully covered at this point, so starting the fade immediately"""
+        assert old_cs_finally in qsmt, "QuaverScreenManager ChangeScreen finally anchor missing"
+        qsmt = qsmt.replace(old_cs_finally, new_cs_finally, 1)
+        qsm_cs.write_text(qsmt, encoding="utf-8")
+
+smp_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Preview" / "SelectMapPreviewContainer.cs"
+if smp_cs.is_file():
+    smpt = smp_cs.read_text(encoding="utf-8-sig")
+    if "GameplayScreen GL-dispatch" not in smpt:
+        old_smp = """                var gameplay = new GameplayScreen(qua, map.Md5Checksum, new List<Score>(), autoplay, true, 0,
+                    false, null, null, true);
+
+                gameplay.HandleReplaySeeking();"""
+        new_smp = """                // GameplayScreen GL-dispatch
+                GameplayScreen? gameplay = null;
+                if (global::System.OperatingSystem.IsAndroid() && GameBase.Game != null &&
+                    Thread.CurrentThread.ManagedThreadId != GameBase.Game.MainThreadId)
+                {
+                    Exception? cap = null;
+                    var done = new ManualResetEventSlim(false);
+                    GameBase.Game.ScheduleRenderTargetDraw(() =>
+                    {
+                        try
+                        {
+                            if (!token.IsCancellationRequested)
+                            {
+                                gameplay = new GameplayScreen(qua, map.Md5Checksum, new List<Score>(), autoplay, true, 0,
+                                    false, null, null, true);
+                                gameplay.HandleReplaySeeking();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            cap = ex;
+                        }
+                        finally
+                        {
+                            try { done.Set(); } catch (ObjectDisposedException) { }
+                        }
+                    });
+                    while (!done.Wait(25))
+                    {
+                        if (token.IsCancellationRequested)
+                            break;
+                    }
+                    if (done.IsSet)
+                        done.Dispose();
+                    if (cap != null)
+                        throw cap;
+                    if (gameplay == null)
+                        return null!;
+                }
+                else
+                {
+                    gameplay = new GameplayScreen(qua, map.Md5Checksum, new List<Score>(), autoplay, true, 0,
+                        false, null, null, true);
+                    gameplay.HandleReplaySeeking();
+                }"""
+        assert old_smp in smpt, "SelectMapPreviewContainer anchor missing"
+        smpt = smpt.replace(old_smp, new_smp, 1)
+        smp_cs.write_text(smpt, encoding="utf-8")
+
+th_cs = root / "Wobble" / "Wobble" / "Scheduling" / "TaskHandler.cs"
+if th_cs.is_file():
+    tht = th_cs.read_text(encoding="utf-8-sig")
+    old_th_fatal = 'global::Wobble.Logging.AndroidDiagnostics.Fatal("TaskHandler", e);'
+    if old_th_fatal in tht:
+        tht = tht.replace(
+            old_th_fatal,
+            'global::Wobble.Logging.AndroidDiagnostics.Trace("TaskHandler<" + typeof(T).Name + "," + typeof(TResult).Name + "> ERROR: " + e);',
+            1,
+        )
+        th_cs.write_text(tht, encoding="utf-8")
+
+# 26) ScrollContainer.Draw & RoundedButton.Draw: ScissorRectangle seguro con Viewport bounds, TryEndBatch y try/finally
+sc_cs = root / "Wobble" / "Wobble" / "Graphics" / "Sprites" / "ScrollContainer.cs"
+if sc_cs.is_file():
+    sct = sc_cs.read_text(encoding="utf-8-sig")
+    if "NestedScissorRasterizer" not in sct:
+        old_sc_draw = """        public override void Draw(GameTime gameTime)
+        {
+            // Get the current scissor rectangle and save it so that we can reset it back.
+            // to its original.
+            var currentRect = GameBase.Game.GraphicsDevice.ScissorRectangle;
+
+            // Find the width and height scale of the window.
+            var widthScale = GameBase.Game.Graphics.PreferredBackBufferWidth / WindowManager.Width;
+            var heightScale = GameBase.Game.Graphics.PreferredBackBufferHeight / WindowManager.Height;
+
+            // Calculate the new rectangle taking into account the scaling of the window.
+            var rect = new Rectangle()
+            {
+                X = (int)(ScreenRectangle.X * widthScale),
+                Y = (int)(ScreenRectangle.Y * heightScale),
+                Width = (int)(ScreenRectangle.Width * widthScale),
+                Height = (int)(ScreenRectangle.Height * heightScale),
+            };
+
+            // Set new scissor rect to the scaled rect.
+            GameBase.Game.GraphicsDevice.ScissorRectangle = rect;
+
+            // Draw sprite + children.
+            base.Draw(gameTime);
+
+            // Reset scissor rect back to original
+            GameBase.Game.GraphicsDevice.ScissorRectangle = currentRect;
+        }"""
+        new_sc_draw = """        private static readonly RasterizerState NestedScissorRasterizer = new RasterizerState
+        {
+            ScissorTestEnable = true,
+            CullMode = CullMode.None
+        };
+
+        public override void Draw(GameTime gameTime)
+        {
+            if (!Visible || ScreenRectangle.Width <= 0 || ScreenRectangle.Height <= 0)
+                return;
+
+            var game = GameBase.Game;
+            var graphicsDevice = game?.GraphicsDevice;
+            if (graphicsDevice == null)
+            {
+                base.Draw(gameTime);
+                return;
+            }
+
+            var viewport = graphicsDevice.Viewport;
+            var widthScale = WindowManager.Width > 0 ? (float)viewport.Width / WindowManager.Width : 1f;
+            var heightScale = WindowManager.Height > 0 ? (float)viewport.Height / WindowManager.Height : 1f;
+
+            var rect = new Rectangle(
+                (int)(ScreenRectangle.X * widthScale),
+                (int)(ScreenRectangle.Y * heightScale),
+                (int)Math.Ceiling(ScreenRectangle.Width * widthScale),
+                (int)Math.Ceiling(ScreenRectangle.Height * heightScale));
+
+            rect = Rectangle.Intersect(rect, viewport.Bounds);
+            if (rect.Width <= 0 || rect.Height <= 0)
+                return;
+
+            _ = game.TryEndBatch();
+            var currentRect = graphicsDevice.ScissorRectangle;
+            var oldRasterizer = graphicsDevice.RasterizerState;
+            var wasNestedScissor = oldRasterizer?.ScissorTestEnable == true;
+            if (wasNestedScissor)
+                rect = Rectangle.Intersect(rect, currentRect);
+
+            try
+            {
+                if (rect.Width > 0 && rect.Height > 0)
+                {
+                    graphicsDevice.ScissorRectangle = rect;
+                    base.Draw(gameTime);
+                }
+            }
+            finally
+            {
+                _ = game.TryEndBatch();
+                graphicsDevice.ScissorRectangle = currentRect;
+                if (wasNestedScissor)
+                {
+                    var opts = GameBase.DefaultSpriteBatchOptions;
+                    var transform = opts.DoNotScale ? (Matrix?)null : WindowManager.Scale;
+                    game.BeginBatch(opts.SortMode, opts.BlendState, opts.SamplerState, opts.DepthStencilState,
+                        NestedScissorRasterizer, opts.Shader?.ShaderEffect, transform);
+                    GameBase.DefaultSpriteBatchInUse = false;
+                }
+            }
+        }"""
+        assert old_sc_draw in sct, "ScrollContainer.Draw anchor missing"
+        sct = sct.replace(old_sc_draw, new_sc_draw, 1)
+        sc_cs.write_text(sct, encoding="utf-8")
+
+rb_cs = root / "Wobble" / "Wobble" / "Graphics" / "Buttons" / "RoundedButton.cs"
+if rb_cs.is_file():
+    rbt = rb_cs.read_text(encoding="utf-8-sig")
+    if "NestedScissorRasterizer" not in rbt:
+        old_rb_draw = """        public override void Draw(GameTime gameTime)
+        {
+            var isTransitioning = HoverExpansionInitialized && HoverExpansionProgress > 0 &&
+                                  HoverExpansionProgress < 1;
+
+            if (!isTransitioning)
+            {
+                base.Draw(gameTime);
+                return;
+            }
+
+            var graphicsDevice = GameBase.Game.GraphicsDevice;
+            var previousScissorRectangle = graphicsDevice.ScissorRectangle;
+            var widthScale = GameBase.Game.Graphics.PreferredBackBufferWidth / WindowManager.Width;
+            var heightScale = GameBase.Game.Graphics.PreferredBackBufferHeight / WindowManager.Height;
+            var buttonRectangle = new Rectangle(
+                (int) (ScreenRectangle.X * widthScale),
+                (int) (ScreenRectangle.Y * heightScale),
+                (int) Math.Ceiling(ScreenRectangle.Width * widthScale),
+                (int) Math.Ceiling(ScreenRectangle.Height * heightScale));
+
+            graphicsDevice.ScissorRectangle = Rectangle.Intersect(previousScissorRectangle, buttonRectangle);
+            SpriteBatchOptions = HoverClipSpriteBatchOptions;
+            base.Draw(gameTime);
+            _ = GameBase.Game.TryEndBatch();
+            SpriteBatchOptions = null;
+            graphicsDevice.ScissorRectangle = previousScissorRectangle;
+        }"""
+        new_rb_draw = """        private static readonly RasterizerState NestedScissorRasterizer = new RasterizerState
+        {
+            ScissorTestEnable = true,
+            CullMode = CullMode.None
+        };
+
+        public override void Draw(GameTime gameTime)
+        {
+            var isTransitioning = HoverExpansionInitialized && HoverExpansionProgress > 0 &&
+                                  HoverExpansionProgress < 1;
+
+            if (!isTransitioning)
+            {
+                base.Draw(gameTime);
+                return;
+            }
+
+            var game = GameBase.Game;
+            var graphicsDevice = game?.GraphicsDevice;
+            if (graphicsDevice == null)
+            {
+                base.Draw(gameTime);
+                return;
+            }
+
+            var viewport = graphicsDevice.Viewport;
+            var widthScale = WindowManager.Width > 0 ? (float)viewport.Width / WindowManager.Width : 1f;
+            var heightScale = WindowManager.Height > 0 ? (float)viewport.Height / WindowManager.Height : 1f;
+            var buttonRectangle = new Rectangle(
+                (int) (ScreenRectangle.X * widthScale),
+                (int) (ScreenRectangle.Y * heightScale),
+                (int) Math.Ceiling(ScreenRectangle.Width * widthScale),
+                (int) Math.Ceiling(ScreenRectangle.Height * heightScale));
+            buttonRectangle = Rectangle.Intersect(buttonRectangle, viewport.Bounds);
+            if (buttonRectangle.Width <= 0 || buttonRectangle.Height <= 0)
+                return;
+
+            _ = game.TryEndBatch();
+            var previousScissorRectangle = graphicsDevice.ScissorRectangle;
+            var oldRasterizer = graphicsDevice.RasterizerState;
+            var wasNestedScissor = oldRasterizer?.ScissorTestEnable == true;
+            if (wasNestedScissor)
+                buttonRectangle = Rectangle.Intersect(previousScissorRectangle, buttonRectangle);
+
+            try
+            {
+                if (buttonRectangle.Width > 0 && buttonRectangle.Height > 0)
+                {
+                    graphicsDevice.ScissorRectangle = buttonRectangle;
+                    SpriteBatchOptions = HoverClipSpriteBatchOptions;
+                    base.Draw(gameTime);
+                }
+            }
+            finally
+            {
+                _ = game.TryEndBatch();
+                SpriteBatchOptions = null;
+                graphicsDevice.ScissorRectangle = previousScissorRectangle;
+                if (wasNestedScissor)
+                {
+                    var opts = GameBase.DefaultSpriteBatchOptions;
+                    var transform = opts.DoNotScale ? (Matrix?)null : WindowManager.Scale;
+                    game.BeginBatch(opts.SortMode, opts.BlendState, opts.SamplerState, opts.DepthStencilState,
+                        NestedScissorRasterizer, opts.Shader?.ShaderEffect, transform);
+                    GameBase.DefaultSpriteBatchInUse = false;
+                }
+            }
+        }"""
+        assert old_rb_draw in rbt, "RoundedButton.Draw anchor missing"
+        rbt = rbt.replace(old_rb_draw, new_rb_draw, 1)
+        rb_cs.write_text(rbt, encoding="utf-8")
+
+# 27) SpriteMaskContainer: crear AlphaTestEffect en hilo GL si se instancia fuera del hilo principal
+smc_cs = root / "Wobble" / "Wobble" / "Graphics" / "Sprites" / "SpriteMaskContainer.cs"
+if smc_cs.is_file():
+    smct = smc_cs.read_text(encoding="utf-8-sig")
+    if "MainThreadId" not in smct:
+        smct = smct.replace(
+            "using System.Collections.Generic;",
+            "using System.Collections.Generic;\nusing System.Threading;",
+            1,
+        )
+        old_smc_ctor = """            RefreshProjection();
+
+            MaskAlphaTestEffect = new AlphaTestEffect(GameBase.Game.Graphics.GraphicsDevice)
+            {
+                Projection = Matrix,
+            };"""
+        new_smc_ctor = """            RefreshProjection();
+
+            if (global::System.OperatingSystem.IsAndroid() && GameBase.Game != null &&
+                Thread.CurrentThread.ManagedThreadId != GameBase.Game.MainThreadId)
+            {
+                AlphaTestEffect eff = null;
+                var done = new ManualResetEventSlim(false);
+                GameBase.Game.ScheduleRenderTargetDraw(() =>
+                {
+                    try
+                    {
+                        eff = new AlphaTestEffect(GameBase.Game.Graphics.GraphicsDevice)
+                        {
+                            Projection = Matrix,
+                        };
+                    }
+                    finally
+                    {
+                        try { done.Set(); } catch (ObjectDisposedException) { }
+                    }
+                });
+                done.Wait(5000);
+                if (done.IsSet)
+                    done.Dispose();
+                MaskAlphaTestEffect = eff ?? new AlphaTestEffect(GameBase.Game.Graphics.GraphicsDevice)
+                {
+                    Projection = Matrix,
+                };
+            }
+            else
+            {
+                MaskAlphaTestEffect = new AlphaTestEffect(GameBase.Game.Graphics.GraphicsDevice)
+                {
+                    Projection = Matrix,
+                };
+            }"""
+        assert old_smc_ctor in smct, "SpriteMaskContainer ctor anchor missing"
+        smct = smct.replace(old_smc_ctor, new_smc_ctor, 1)
+        old_smc_create = """            return new AlphaTestEffect(GameBase.Game.GraphicsDevice)
+            {
+                Projection = Matrix,
+                Alpha = alpha,
+            };"""
+        new_smc_create = """            if (global::System.OperatingSystem.IsAndroid() && GameBase.Game != null &&
+                Thread.CurrentThread.ManagedThreadId != GameBase.Game.MainThreadId)
+            {
+                AlphaTestEffect eff = null;
+                var done = new ManualResetEventSlim(false);
+                GameBase.Game.ScheduleRenderTargetDraw(() =>
+                {
+                    try
+                    {
+                        eff = new AlphaTestEffect(GameBase.Game.GraphicsDevice)
+                        {
+                            Projection = Matrix,
+                            Alpha = alpha,
+                        };
+                    }
+                    finally
+                    {
+                        try { done.Set(); } catch (ObjectDisposedException) { }
+                    }
+                });
+                done.Wait(5000);
+                if (done.IsSet)
+                    done.Dispose();
+                if (eff != null)
+                    return eff;
+            }
+
+            return new AlphaTestEffect(GameBase.Game.GraphicsDevice)
+            {
+                Projection = Matrix,
+                Alpha = alpha,
+            };"""
+        assert old_smc_create in smct, "SpriteMaskContainer CreateAlphaTestEffect anchor missing"
+        smct = smct.replace(old_smc_create, new_smc_create, 1)
+        smc_cs.write_text(smct, encoding="utf-8") 
