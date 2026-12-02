@@ -255,6 +255,28 @@ if wg.is_file():
             'MainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;\n            global::Wobble.Logging.AndroidDiagnostics.Trace("WobbleGame.LoadContent start tid=" + MainThreadId + " gd=" + (GraphicsDevice != null));',
         )
         changed = True
+    old_rt_loop = (
+        "            for (var i = scheduledRenderTargetDrawCount - 1; i >= 0; i--)\n"
+        "                ScheduledRenderTargetDrawsToRun[i]?.Invoke();"
+    )
+    new_rt_loop = (
+        "            for (var i = scheduledRenderTargetDrawCount - 1; i >= 0; i--)\n"
+        "            {\n"
+        "                try\n"
+        "                {\n"
+        "                    ScheduledRenderTargetDrawsToRun[i]?.Invoke();\n"
+        "                }\n"
+        "                catch (Exception ex)\n"
+        "                {\n"
+        "                    Logger.Error(ex, LogType.Runtime);\n"
+        "                    try { _ = TryEndBatch(); } catch { }\n"
+        "                    try { GraphicsDevice?.SetRenderTarget(null); } catch { }\n"
+        "                }\n"
+        "            }"
+    )
+    if old_rt_loop in wt:
+        wt = wt.replace(old_rt_loop, new_rt_loop, 1)
+        changed = True
     if "#if DEBUG\n            DebugOverlay = new DebugOverlay();\n#endif" in wt:
         wt = wt.replace(
             "#if DEBUG\n            DebugOverlay = new DebugOverlay();\n#endif",
@@ -406,7 +428,7 @@ if qg.is_file():
         "            if (!global::System.OperatingSystem.IsAndroid())\n"
         "                Window.IsBorderless = ConfigManager.WindowBorderless.Value;"
     )
-    if old_bl0 in qt:
+    if old_bl0 in qt and new_bl0 not in qt:
         qt = qt.replace(old_bl0, new_bl0, 1)
         q_changed = True 
 
@@ -601,7 +623,7 @@ if es.is_file():
         est = est.replace(old_lp, new_lp)
         es.write_text(est, encoding="utf-8")
 
-# 6) MainActivity: HUD visible desde el primer instante + Safe Area (notch) + Haptica (Vibrator) + VIBRATE
+# 6) MainActivity: lanzamiento limpio user-friendly (sin boton LOGS, sin banner amarillo, sin secuestro de volumen/crashes) + Safe Area + Haptica + Mando
 manifest_xml = root / "android-head" / "AndroidManifest.xml"
 if manifest_xml.is_file():
     mxt = manifest_xml.read_text(encoding="utf-8-sig")
@@ -615,14 +637,14 @@ if manifest_xml.is_file():
 ma = root / "android-head" / "MainActivity.cs"
 if ma.is_file():
     ma.write_text(r"""using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
-using System.Collections.Generic;
-using Android.Hardware.Input; 
+using Android.Hardware.Input;
 using Android.OS;
 using Android.Views;
 using Android.Widget;
@@ -635,19 +657,19 @@ namespace QuaverAndroid
     [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true, LaunchMode = LaunchMode.SingleInstance,
         Theme = "@android:style/Theme.Material.NoActionBar.Fullscreen",
         ScreenOrientation = ScreenOrientation.SensorLandscape,
-        ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize)]
+        ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Navigation | ConfigChanges.UiMode)]
     public class MainActivity : AndroidGameActivity, global::Android.Hardware.Input.InputManager.IInputDeviceListener
     {
-        private string _crashFile;
+        private string _crashLogFile;
         private Quaver.Shared.QuaverGame _game;
         private View _gameView;
         private FrameLayout _rootFrame;
-        private TextView _statusText;
         private Handler _handler;
-        private volatile bool _reportShown;
+        private volatile bool _gameStarted;
+        private volatile bool _startupErrorShown;
         private Vibrator _vibrator;
         private global::Android.Hardware.Input.InputManager _androidInputManager;
-        private readonly Dictionary<int, string> _connectedGamepads = new Dictionary<int, string>(); 
+        private readonly Dictionary<int, string> _connectedGamepads = new Dictionary<int, string>();
 
         protected override void OnCreate(Bundle bundle)
         {
@@ -657,47 +679,38 @@ namespace QuaverAndroid
 
             var dataDir = FilesDir.AbsolutePath;
             Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
-            _crashFile = Path.Combine(dataDir, "informe-fallo.txt");
-            HookCrashHandlers();
-            InitHaptics();
-
             foreach (var dir in new[] { "Songs", "Skins", "Screenshots", "Replays", "Backup", "Logs", "Workshop" })
             {
                 try { Directory.CreateDirectory(Path.Combine(dataDir, dir)); } catch { }
             }
 
-            if (File.Exists(_crashFile))
+            _crashLogFile = Path.Combine(dataDir, "Logs", "crash.log");
+
+            // Archivar silenciosamente informes heredados de versiones de prueba para no bloquear el arranque
+            try
             {
-                ShowReport(File.ReadAllText(_crashFile));
-                return;
+                var legacyCrash = Path.Combine(dataDir, "informe-fallo.txt");
+                if (File.Exists(legacyCrash))
+                {
+                    var archived = Path.Combine(dataDir, "Logs", "last-crash.log");
+                    if (File.Exists(archived))
+                        File.Delete(archived);
+                    File.Move(legacyCrash, archived);
+                }
             }
+            catch { }
+
+            HookCrashHandlers();
+            InitHaptics();
 
             _rootFrame = new FrameLayout(this);
             _rootFrame.SetBackgroundColor(global::Android.Graphics.Color.Black);
-
-            _statusText = new TextView(this) { Text = "Iniciando Quaver..." };
-            _statusText.SetTextColor(global::Android.Graphics.Color.Yellow);
-            _statusText.SetBackgroundColor(global::Android.Graphics.Color.Argb(160, 0, 0, 0));
-            _statusText.SetPadding(16, 8, 16, 8);
-            _statusText.TextSize = 12;
-            _rootFrame.AddView(_statusText, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent,
-                GravityFlags.Top | GravityFlags.Left));
-
-            var logsBtn = new Button(this) { Text = "LOGS", Focusable = false, FocusableInTouchMode = false }; 
-            logsBtn.SetBackgroundColor(global::Android.Graphics.Color.Argb(210, 180, 30, 30));
-            logsBtn.SetTextColor(global::Android.Graphics.Color.White);
-            logsBtn.Click += (s, e) => ShowReport(BuildLogText());
-            _rootFrame.AddView(logsBtn, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent,
-                GravityFlags.Top | GravityFlags.Right));
-
             SetContentView(_rootFrame);
+
             ApplyImmersiveBlackWindow();
             UpdateSafeAreaInsets();
             _handler = new Handler(Looper.MainLooper);
-            InitAndroidGamepadListener(); 
-            ScheduleTracePoll();
+            InitAndroidGamepadListener();
             AndroidDiagnostics.Trace("01.OnCreate dataDir=" + dataDir);
 
             foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype", "openal32" })
@@ -733,8 +746,20 @@ namespace QuaverAndroid
             catch (Exception e)
             {
                 WriteReport(e, "arranque");
-                ShowReport(File.Exists(_crashFile) ? File.ReadAllText(_crashFile) : e.ToString());
+                ShowStartupErrorDialog();
             }
+        }
+
+        protected override void OnResume()
+        {
+            try { base.OnResume(); } catch { }
+            ApplyImmersiveBlackWindow();
+            UpdateSafeAreaInsets();
+        }
+
+        protected override void OnPause()
+        {
+            try { base.OnPause(); } catch { }
         }
 
         private void ApplyImmersiveBlackWindow()
@@ -906,7 +931,7 @@ namespace QuaverAndroid
 
         private void StartQuaver(string workDir)
         {
-           Wobble.WobbleGame.WorkingDirectory = workDir;
+            Wobble.WobbleGame.WorkingDirectory = workDir;
             System.IO.Directory.SetCurrentDirectory(workDir);
             System.Environment.CurrentDirectory = workDir;
             AndroidDiagnostics.Trace("02.Batteries_V2.Init");
@@ -914,7 +939,7 @@ namespace QuaverAndroid
             AndroidDiagnostics.Trace("03.ConfigManager.Initialize");
             Wobble.Logging.Logger.Initialize();
             Quaver.Shared.Config.ConfigManager.Initialize();
-            Quaver.Shared.Config.StructuredConfigManager.Initialize();  
+            Quaver.Shared.Config.StructuredConfigManager.Initialize();
             System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
             System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
             System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
@@ -929,45 +954,22 @@ namespace QuaverAndroid
                     ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
             }
             UpdateSafeAreaInsets();
+            _gameStarted = true;
             AndroidDiagnostics.Trace("06.game.Run()");
             _game.Run();
-        }
-
-        private void ScheduleTracePoll()
-        {
-            if (_reportShown)
-                return;
-            _handler?.PostDelayed(() =>
-            {
-                if (_reportShown)
-                    return;
-                try
-                {
-                    var tracePath = Path.Combine(FilesDir.AbsolutePath, "Logs", "boot-trace.log");
-                    if (File.Exists(tracePath) && _statusText != null)
-                    {
-                        var lines = ReadTailShared(tracePath, 1024).TrimEnd().Split('\n');
-                        if (lines.Length > 0)
-                            _statusText.Text = lines[lines.Length - 1].Trim();
-                    }
-                }
-                catch { }
-                ScheduleTracePoll();
-            }, 600);
         }
 
         private void HookCrashHandlers()
         {
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
             {
-                var ex = e.ExceptionObject as Exception;
-                WriteReport(ex, "AppDomain");
-                TryShowFatalUi(ex != null ? ex.ToString() : "(sin excepcion)");
+                WriteReport(e.ExceptionObject as Exception, "AppDomain");
             };
             Android.Runtime.AndroidEnvironment.UnhandledExceptionRaiser += (s, e) =>
             {
                 WriteReport(e.Exception, "Android");
-                TryShowFatalUi(e.Exception != null ? e.Exception.ToString() : "(sin excepcion)");
+                if (_gameStarted)
+                    e.Handled = true;
             };
             TaskScheduler.UnobservedTaskException += (s, e) =>
             {
@@ -976,25 +978,8 @@ namespace QuaverAndroid
             };
             AndroidDiagnostics.OnFatal += msg =>
             {
-                WriteTextReport("TaskHandler/Fatal", msg);
-                TryShowFatalUi(msg);
+                WriteTextReport("Runtime", msg);
             };
-        }
-
-        private void TryShowFatalUi(string msg)
-        {
-            if (_reportShown)
-                return;
-            try
-            {
-                RunOnUiThread(() =>
-                {
-                    if (_reportShown)
-                        return;
-                    ShowReport(BuildLogText() + "\n\n=== EXCEPCION ===\n" + msg);
-                });
-            }
-            catch { }
         }
 
         private void WriteTextReport(string origin, string body)
@@ -1002,16 +987,14 @@ namespace QuaverAndroid
             try
             {
                 var sb = new StringBuilder();
-                sb.AppendLine("Quaver Android (comunitario) - informe de fallo");
-                sb.AppendLine("Origen: " + origin);
-                sb.AppendLine("Hora UTC: " + DateTime.UtcNow.ToString("u"));
-                sb.AppendLine("Dispositivo: " + Build.Manufacturer + " " + Build.Model + " / Android " + Build.VERSION.Release + " (API " + (int)Build.VERSION.SdkInt + ")");
-                sb.AppendLine();
-                sb.AppendLine(body);
-                if (File.Exists(_crashFile) && new FileInfo(_crashFile).Length < 65536)
-                    File.AppendAllText(_crashFile, "\n\n--- REGISTRO ADICIONAL ---\n\n" + sb);
-                else
-                    File.WriteAllText(_crashFile, sb.ToString());
+                sb.AppendLine("[" + DateTime.UtcNow.ToString("u") + "] [" + origin + "] " + body);
+                if (!string.IsNullOrEmpty(_crashLogFile))
+                {
+                    if (File.Exists(_crashLogFile) && new FileInfo(_crashLogFile).Length > 131072)
+                        File.WriteAllText(_crashLogFile, sb.ToString());
+                    else
+                        File.AppendAllText(_crashLogFile, sb.ToString());
+                }
                 Android.Util.Log.Error("QuaverAndroid", sb.ToString());
             }
             catch { }
@@ -1020,22 +1003,56 @@ namespace QuaverAndroid
         private void WriteReport(Exception ex, string origin) =>
             WriteTextReport(origin, ex != null ? ex.ToString() : "(sin excepcion)");
 
-        private static string ReadShared(string path)
+        private void ShowStartupErrorDialog()
         {
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var sr = new StreamReader(fs))
-                return sr.ReadToEnd();
-        }
+            if (_startupErrorShown)
+                return;
+            _startupErrorShown = true;
 
-        private static string ReadTailShared(string path, int maxBytes)
-        {
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            try
             {
-                if (fs.Length > maxBytes)
-                    fs.Seek(-maxBytes, SeekOrigin.End);
-                using (var sr = new StreamReader(fs))
-                    return sr.ReadToEnd();
+                var layout = new LinearLayout(this) { Orientation = Orientation.Vertical };
+                layout.SetBackgroundColor(global::Android.Graphics.Color.Rgb(16, 18, 26));
+                layout.SetGravity(GravityFlags.Center);
+                layout.SetPadding(64, 48, 64, 48);
+
+                var title = new TextView(this) { Text = "No se pudo iniciar Quaver" };
+                title.TextSize = 20;
+                title.SetTextColor(global::Android.Graphics.Color.White);
+                title.Gravity = GravityFlags.CenterHorizontal;
+
+                var subtitle = new TextView(this)
+                {
+                    Text = "Ocurrio un problema al preparar los recursos del juego. Puedes reintentar o cerrar la aplicacion."
+                };
+                subtitle.TextSize = 14;
+                subtitle.SetTextColor(global::Android.Graphics.Color.Rgb(190, 200, 220));
+                subtitle.Gravity = GravityFlags.CenterHorizontal;
+                subtitle.SetPadding(0, 16, 0, 32);
+
+                var retry = new Button(this) { Text = "Reintentar" };
+                retry.Click += (s, e) =>
+                {
+                    try
+                    {
+                        Recreate();
+                    }
+                    catch
+                    {
+                        Android.OS.Process.KillProcess(Android.OS.Process.MyPid());
+                    }
+                };
+
+                var close = new Button(this) { Text = "Cerrar" };
+                close.Click += (s, e) => Android.OS.Process.KillProcess(Android.OS.Process.MyPid());
+
+                layout.AddView(title);
+                layout.AddView(subtitle);
+                layout.AddView(retry);
+                layout.AddView(close);
+                SetContentView(layout);
             }
+            catch { }
         }
 
         private void InitAndroidGamepadListener()
@@ -1052,8 +1069,8 @@ namespace QuaverAndroid
                 {
                     foreach (var id in ids)
                     {
-                        var dev = InputDevice.GetDevice(id);
-                        if (IsGamepadDevice(dev))
+                        var dev = _androidInputManager.GetInputDevice(id);
+                        if (dev != null && IsGamepadDevice(dev))
                         {
                             var name = string.IsNullOrWhiteSpace(dev.Name) ? $"Mando #{id}" : dev.Name;
                             _connectedGamepads[id] = name;
@@ -1070,7 +1087,7 @@ namespace QuaverAndroid
 
         private static bool IsGamepadDevice(InputDevice dev)
         {
-            if (dev == null || dev.IsVirtual)
+            if (dev == null)
                 return false;
             var src = (int)dev.Sources;
             return (src & 0x00000400) != 0 || (src & 0x01000000) != 0;
@@ -1080,22 +1097,8 @@ namespace QuaverAndroid
         {
             try
             {
-                var dev = InputDevice.GetDevice(deviceId);
-                if (!IsGamepadDevice(dev))
-                    return;
-                var name = string.IsNullOrWhiteSpace(dev.Name) ? $"Mando #{deviceId}" : dev.Name;
-                _connectedGamepads[deviceId] = name;
-                AndroidPlatformBridge.NotifyGamepadConnection(name, true);
-            }
-            catch { }
-        }
-
-        public void OnInputDeviceChanged(int deviceId)
-        {
-            try
-            {
-                var dev = InputDevice.GetDevice(deviceId);
-                if (IsGamepadDevice(dev) && !_connectedGamepads.ContainsKey(deviceId))
+                var dev = _androidInputManager?.GetInputDevice(deviceId);
+                if (dev != null && IsGamepadDevice(dev))
                 {
                     var name = string.IsNullOrWhiteSpace(dev.Name) ? $"Mando #{deviceId}" : dev.Name;
                     _connectedGamepads[deviceId] = name;
@@ -1103,6 +1106,10 @@ namespace QuaverAndroid
                 }
             }
             catch { }
+        }
+
+        public void OnInputDeviceChanged(int deviceId)
+        {
         }
 
         public void OnInputDeviceRemoved(int deviceId)
@@ -1113,6 +1120,10 @@ namespace QuaverAndroid
                 {
                     _connectedGamepads.Remove(deviceId);
                     AndroidPlatformBridge.NotifyGamepadConnection(name, false);
+                }
+                else
+                {
+                    AndroidPlatformBridge.NotifyGamepadConnection("Mando", false);
                 }
             }
             catch { }
@@ -1130,20 +1141,7 @@ namespace QuaverAndroid
 
         public override bool DispatchKeyEvent(KeyEvent e)
         {
-            if (e != null && e.KeyCode == Keycode.VolumeDown && e.Action == KeyEventActions.Down)
-            {
-                try
-                {
-                    ShowReport(BuildLogText());
-                }
-                catch (Exception ex)
-                {
-                    Android.Util.Log.Error("QuaverAndroid", ex.ToString());
-                }
-                return true;
-            }
-
-            if (e != null && !_reportShown)
+            if (e != null && !_startupErrorShown)
             {
                 var kc = (int)e.KeyCode;
                 var src = (int)e.Source;
@@ -1212,83 +1210,9 @@ namespace QuaverAndroid
             }
             return base.DispatchGenericMotionEvent(e);
         }
-
-        private string BuildLogText()
-        {
-            var sb = new StringBuilder();
-            sb.AppendLine("Registro de Quaver Android (boot-trace + Logs)");
-            var dir = Path.Combine(FilesDir.AbsolutePath, "Logs");
-            if (!Directory.Exists(dir))
-            {
-                sb.AppendLine("(no existe la carpeta de registros: " + dir + ")");
-                return sb.ToString();
-            }
-            foreach (var file in Directory.GetFiles(dir, "*.log"))
-            {
-                string[] lines;
-                try
-                {
-                    lines = ReadShared(file).Split(new[] { Convert.ToChar(10) });
-                }
-                catch (Exception e)
-                {
-                    sb.AppendLine("No se pudo leer " + file + ": " + e.Message);
-                    continue;
-                }
-                sb.AppendLine();
-                sb.AppendLine("=== " + Path.GetFileName(file) + " (" + lines.Length + " lineas) ===");
-                for (var i = Math.Max(0, lines.Length - 120); i < lines.Length; i++)
-                    sb.AppendLine(lines[i].TrimEnd(Convert.ToChar(13)));
-            }
-            return sb.ToString();
-        }
-
-        private void ShowReport(string text)
-        {
-            _reportShown = true;
-            if (_gameView != null)
-                _gameView.Visibility = ViewStates.Gone;
-            var layout = new LinearLayout(this) { Orientation = Orientation.Vertical };
-            layout.SetBackgroundColor(global::Android.Graphics.Color.Rgb(20, 20, 28));
-            layout.SetPadding(32, 32, 32, 32);
-
-            var title = new TextView(this) { Text = "Quaver Android: informe" };
-            title.TextSize = 18;
-            title.SetTextColor(global::Android.Graphics.Color.White);
-
-            var copy = new Button(this) { Text = "Copiar informe" };
-            copy.Click += (s, e) =>
-            {
-                var cm = (ClipboardManager)GetSystemService(ClipboardService);
-                cm.PrimaryClip = ClipData.NewPlainText("informe", text);
-                Toast.MakeText(this, "Informe copiado", ToastLength.Short).Show();
-            };
-
-            var close = new Button(this) { Text = "Borrar informe y cerrar" };
-            close.Click += (s, e) =>
-            {
-                try { File.Delete(_crashFile); } catch { }
-                Android.OS.Process.KillProcess(Android.OS.Process.MyPid());
-            };
-
-            var body = new TextView(this) { Text = text };
-            body.TextSize = 11;
-            body.SetTextColor(global::Android.Graphics.Color.White);
-            body.SetTextIsSelectable(true);
-
-            layout.AddView(title);
-            layout.AddView(copy);
-            layout.AddView(close);
-            layout.AddView(body);
-
-            var scroll = new ScrollView(this);
-            scroll.SetBackgroundColor(global::Android.Graphics.Color.Rgb(20, 20, 28));
-            scroll.AddView(layout);
-            SetContentView(scroll);
-        }
     }
 }
-""", encoding="utf-8") 
+""", encoding="utf-8")
     # 7) SteamManager y llamadas Steamworks seguras en Android (evitar DllNotFoundException: steam_api)
 sm = root / "Quaver.Shared" / "Online" / "SteamManager.cs"
 if sm.is_file():
@@ -2009,81 +1933,160 @@ if clip_cs.is_file():
             ct = ct.replace(old_c_top, new_c_top).replace(old_c_ret, new_c_ret).replace(old_c_end, new_c_end)
             clip_cs.write_text(ct, encoding="utf-8")
 
-# 13) QuaverGame.Update / Draw: capturar excepciones sin colgar SyncContext.Send (evita ANR "Quaver no responde")
+# 13) QuaverGame.Update / Draw: recuperacion segura ante errores por frame + limpieza GL (evita congelamientos y "Quaver dejo de funcionar")
 qg_cs = root / "Quaver.Shared" / "QuaverGame.cs"
 if qg_cs.is_file():
     qgt = qg_cs.read_text(encoding="utf-8-sig")
     has_diag_qg = (root / "Wobble" / "Wobble" / "Logging" / "AndroidDiagnostics.cs").is_file()
-    if "_androidFatalStopped" not in qgt and has_diag_qg:
-        old_upd = (
-            "        protected override void Update(GameTime gameTime)\n"
-            "        {\n"
-            "            if (!IsReadyToUpdate)\n"
-            "                return;"
-        )
-        new_upd = (
-            "        private bool _androidFatalStopped;\n\n"
-            "        protected override void Update(GameTime gameTime)\n"
-            "        {\n"
-            "            if (_androidFatalStopped || !IsReadyToUpdate)\n"
-            "                return;\n"
-            "            try\n"
-            "            {"
-        )
-        old_upd_end_android = (
-            "            if (!global::System.OperatingSystem.IsAndroid())\n"
-            "                Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n"
-            "        }"
-        )
-        old_upd_end_plain = (
-            "            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n"
-            "        }"
-        )
-        new_upd_end_tail = (
-            "            }\n"
-            "            catch (Exception ex)\n"
-            "            {\n"
-            "                _androidFatalStopped = true;\n"
-            '                global::Wobble.Logging.AndroidDiagnostics.Fatal("QuaverGame.Update", ex);\n'
-            "            }\n"
-            "        }"
-        )
-        old_drw = (
-            "        protected override void Draw(GameTime gameTime)\n"
-            "        {\n"
-            "            if (!IsReadyToUpdate)\n"
-            "                return;"
-        )
-        new_drw = (
-            "        protected override void Draw(GameTime gameTime)\n"
-            "        {\n"
-            "            if (_androidFatalStopped || !IsReadyToUpdate)\n"
-            "                return;\n"
-            "            try\n"
-            "            {"
-        )
-        old_drw_end = (
-            "            ClearAlphaChannel(gameTime);\n"
-            "        }"
-        )
-        new_drw_end = (
-            "            ClearAlphaChannel(gameTime);\n"
-            "            }\n"
-            "            catch (Exception ex)\n"
-            "            {\n"
-            "                _androidFatalStopped = true;\n"
-            '                global::Wobble.Logging.AndroidDiagnostics.Fatal("QuaverGame.Draw", ex);\n'
-            "            }\n"
-            "        }"
-        )
-        if old_upd in qgt and old_drw in qgt and old_drw_end in qgt and (old_upd_end_android in qgt or old_upd_end_plain in qgt):
-            qgt = qgt.replace(old_upd, new_upd, 1)
-            if old_upd_end_android in qgt:
-                qgt = qgt.replace(old_upd_end_android, "            if (!global::System.OperatingSystem.IsAndroid())\n                Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n" + new_upd_end_tail, 1)
-            else:
-                qgt = qgt.replace(old_upd_end_plain, "            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n" + new_upd_end_tail, 1)
-            qgt = qgt.replace(old_drw, new_drw, 1).replace(old_drw_end, new_drw_end, 1)
+    if "_consecutiveUpdateErrors" not in qgt and has_diag_qg:
+        if "_androidFatalStopped" in qgt:
+            qgt = qgt.replace(
+                "        private bool _androidFatalStopped;",
+                """        private bool _androidFatalStopped;
+        private int _consecutiveUpdateErrors;
+        private int _consecutiveDrawErrors;
+        private long _lastAndroidLoopErrorTicks;
+
+        private void RecordAndroidLoopError(string stage, Exception ex, ref int counter)
+        {
+            counter++;
+            var now = DateTime.UtcNow.Ticks;
+            if (now - _lastAndroidLoopErrorTicks > TimeSpan.TicksPerSecond * 2)
+            {
+                _lastAndroidLoopErrorTicks = now;
+                try { Wobble.Logging.Logger.Error(ex, Wobble.Logging.LogType.Runtime); } catch { }
+                global::Wobble.Logging.AndroidDiagnostics.Trace(stage + " WARN (" + counter + "): " + ex.GetType().Name + ": " + ex.Message);
+            }
+            if (counter >= 30)
+            {
+                _androidFatalStopped = true;
+                global::Wobble.Logging.AndroidDiagnostics.Fatal(stage, ex);
+            }
+        }""",
+                1,
+            )
+            qgt = qgt.replace(
+                """                _androidFatalStopped = true;
+                global::Wobble.Logging.AndroidDiagnostics.Fatal("QuaverGame.Update", ex);""",
+                '                RecordAndroidLoopError("QuaverGame.Update", ex, ref _consecutiveUpdateErrors);',
+                1,
+            )
+            qgt = qgt.replace(
+                """                _androidFatalStopped = true;
+                global::Wobble.Logging.AndroidDiagnostics.Fatal("QuaverGame.Draw", ex);""",
+                """                try { _ = TryEndBatch(); } catch { }
+                try { GraphicsDevice?.SetRenderTarget(null); } catch { }
+                RecordAndroidLoopError("QuaverGame.Draw", ex, ref _consecutiveDrawErrors);""",
+                1,
+            )
+            qgt = qgt.replace(
+                """            ClearAlphaChannel(gameTime);
+            }""",
+                """            ClearAlphaChannel(gameTime);
+                _consecutiveDrawErrors = 0;
+            }""",
+                1,
+            )
+            qgt = qgt.replace(
+                """            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;
+            }""",
+                """            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;
+                _consecutiveUpdateErrors = 0;
+            }""",
+                1,
+            )
             qg_cs.write_text(qgt, encoding="utf-8")
+        else:
+            old_upd = (
+                "        protected override void Update(GameTime gameTime)\n"
+                "        {\n"
+                "            if (!IsReadyToUpdate)\n"
+                "                return;"
+            )
+            new_upd = (
+                "        private bool _androidFatalStopped;\n"
+                "        private int _consecutiveUpdateErrors;\n"
+                "        private int _consecutiveDrawErrors;\n"
+                "        private long _lastAndroidLoopErrorTicks;\n\n"
+                "        private void RecordAndroidLoopError(string stage, Exception ex, ref int counter)\n"
+                "        {\n"
+                "            counter++;\n"
+                "            var now = DateTime.UtcNow.Ticks;\n"
+                "            if (now - _lastAndroidLoopErrorTicks > TimeSpan.TicksPerSecond * 2)\n"
+                "            {\n"
+                "                _lastAndroidLoopErrorTicks = now;\n"
+                "                try { Wobble.Logging.Logger.Error(ex, Wobble.Logging.LogType.Runtime); } catch { }\n"
+                '                global::Wobble.Logging.AndroidDiagnostics.Trace(stage + " WARN (" + counter + "): " + ex.GetType().Name + ": " + ex.Message);\n'
+                "            }\n"
+                "            if (counter >= 30)\n"
+                "            {\n"
+                "                _androidFatalStopped = true;\n"
+                "                global::Wobble.Logging.AndroidDiagnostics.Fatal(stage, ex);\n"
+                "            }\n"
+                "        }\n\n"
+                "        protected override void Update(GameTime gameTime)\n"
+                "        {\n"
+                "            if (_androidFatalStopped || !IsReadyToUpdate)\n"
+                "                return;\n"
+                "            try\n"
+                "            {"
+            )
+            old_upd_end_android = (
+                "            if (!global::System.OperatingSystem.IsAndroid())\n"
+                "                Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n"
+                "        }"
+            )
+            old_upd_end_plain = (
+                "            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n"
+                "        }"
+            )
+            new_upd_end_tail = (
+                "                _consecutiveUpdateErrors = 0;\n"
+                "            }\n"
+                "            catch (Exception ex)\n"
+                "            {\n"
+                '                RecordAndroidLoopError("QuaverGame.Update", ex, ref _consecutiveUpdateErrors);\n'
+                "            }\n"
+                "        }"
+            )
+            old_drw = (
+                "        protected override void Draw(GameTime gameTime)\n"
+                "        {\n"
+                "            if (!IsReadyToUpdate)\n"
+                "                return;"
+            )
+            new_drw = (
+                "        protected override void Draw(GameTime gameTime)\n"
+                "        {\n"
+                "            if (_androidFatalStopped || !IsReadyToUpdate)\n"
+                "                return;\n"
+                "            try\n"
+                "            {"
+            )
+            old_drw_end = (
+                "            ClearAlphaChannel(gameTime);\n"
+                "        }"
+            )
+            new_drw_end = (
+                "            ClearAlphaChannel(gameTime);\n"
+                "            _consecutiveDrawErrors = 0;\n"
+                "            }\n"
+                "            catch (Exception ex)\n"
+                "            {\n"
+                "                try { _ = TryEndBatch(); } catch { }\n"
+                "                try { GraphicsDevice?.SetRenderTarget(null); } catch { }\n"
+                '                RecordAndroidLoopError("QuaverGame.Draw", ex, ref _consecutiveDrawErrors);\n'
+                "            }\n"
+                "        }"
+            )
+            if old_upd in qgt and old_drw in qgt and old_drw_end in qgt and (old_upd_end_android in qgt or old_upd_end_plain in qgt):
+                qgt = qgt.replace(old_upd, new_upd, 1)
+                if old_upd_end_android in qgt:
+                    qgt = qgt.replace(old_upd_end_android, "            if (!global::System.OperatingSystem.IsAndroid())\n                Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n" + new_upd_end_tail, 1)
+                else:
+                    qgt = qgt.replace(old_upd_end_plain, "            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n" + new_upd_end_tail, 1)
+                qgt = qgt.replace(old_drw, new_drw, 1).replace(old_drw_end, new_drw_end, 1)
+                qg_cs.write_text(qgt, encoding="utf-8")
             # 14) Dependencia NuGet SteamKit2 3.5.0 en Quaver.Shared.csproj (para Auth Steam + Workshop API/CDN sin libsteam_api.so)
 qs_csproj = root / "Quaver.Shared" / "Quaver.Shared.csproj"
 if qs_csproj.is_file():
@@ -7677,4 +7680,1818 @@ if smc_cs.is_file():
             };"""
         assert old_smc_create in smct, "SpriteMaskContainer CreateAlphaTestEffect anchor missing"
         smct = smct.replace(old_smc_create, new_smc_create, 1)
-        smc_cs.write_text(smct, encoding="utf-8") 
+        smc_cs.write_text(smct, encoding="utf-8")
+
+# 28) Estabilidad Android: AssetLoader en hilo GL con fallback 1x1, TaskHandler dispose-safe, Vsync por defecto, SkinManager sin FileSystemWatcher
+al_cs = root / "Wobble" / "Wobble" / "Assets" / "AssetLoader.cs"
+if al_cs.is_file():
+    alt = al_cs.read_text(encoding="utf-8-sig")
+    if "LoadTexture2DFromBytesSafe" not in alt:
+        alt = alt.replace(
+            "using System.Collections.Generic;\nusing System.IO;\nusing System.Resources;",
+            "using System;\nusing System.Collections.Generic;\nusing System.IO;\nusing System.Resources;\nusing System.Threading;",
+            1,
+        )
+        alt = alt.replace("if (data == null || data.Length == 0) { var fb = new Texture2D(GameBase.Game.GraphicsDevice, 1, 1); fb.SetData(new[] { Color.White }); return fb; }\n            ", "")
+        old_al_methods = """        public static Texture2D LoadTexture2D(byte[] data)
+        {
+            using (var stream = new MemoryStream(data))
+                return Texture2D.FromStream(GameBase.Game.GraphicsDevice, stream);
+        }
+
+        /// <summary>
+        ///     Loads a Texture2D from a stream
+        /// </summary>
+        /// <param name="s"></param>
+        /// <returns></returns>
+        public static Texture2D LoadTexture2D(Stream s) => Texture2D.FromStream(GameBase.Game.GraphicsDevice, s);
+
+        /// <summary>
+        ///     Loads an embedded resource from a resource manager
+        /// </summary>
+        /// <param name="rm"></param>
+        /// <param name="name"></param>
+        /// <returns></returns>
+        public static Texture2D LoadTexture2D(ResourceManager rm, string name) => LoadTexture2D(GetResource(rm, name));
+
+        /// <summary>
+        ///     Loads a spritesheet in from a texture 2d given the number of rows and columns.
+        /// </summary>
+        /// <param name="tex"></param>
+        /// <param name="rows"></param>
+        /// <param name="columns"></param>
+        /// <returns></returns>
+        public static List<Texture2D> LoadSpritesheetFromTexture(Texture2D tex, int rows, int columns)
+        {
+            var frames = new List<Texture2D>();
+
+            // Get the width and height of each individual texture.
+            var imgWidth = tex.Width / columns;
+            var imgHeight = tex.Height / rows;
+
+            for (var i = 0; i < rows * columns; i++)
+            {
+                // Get the specific row and column from the index.
+                var row = i / columns;
+                var column = i % columns;
+
+                var sourceRect = new Rectangle(imgWidth * column, imgHeight * row, imgWidth, imgHeight);
+                var cropTexture = new Texture2D(GameBase.Game.GraphicsDevice, sourceRect.Width, sourceRect.Height);
+                var data = new Color[sourceRect.Width * sourceRect.Height];
+                tex.GetData(0, sourceRect, data, 0, data.Length);
+                cropTexture.SetData(data);
+
+                frames.Add(cropTexture);
+            }
+
+            return frames;
+        }"""
+        new_al_methods = """        private static bool ShouldDispatchToGlThread()
+        {
+            var game = GameBase.Game;
+            return global::System.OperatingSystem.IsAndroid() && game != null &&
+                   game.MainThreadId != 0 && Thread.CurrentThread.ManagedThreadId != game.MainThreadId;
+        }
+
+        private static Texture2D CreateFallbackTexture(GraphicsDevice gd)
+        {
+            try
+            {
+                if (gd != null && !gd.IsDisposed)
+                {
+                    var fallback = new Texture2D(gd, 1, 1);
+                    fallback.SetData(new[] { Color.Transparent });
+                    return fallback;
+                }
+            }
+            catch
+            {
+            }
+
+            return WobbleAssets.WhiteBox;
+        }
+
+        private static Texture2D LoadTexture2DFromBytesSafe(byte[] data)
+        {
+            if (data == null || data.Length == 0)
+                return CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+
+            if (!ShouldDispatchToGlThread())
+            {
+                try
+                {
+                    var gd = GameBase.Game?.GraphicsDevice;
+                    if (gd == null || gd.IsDisposed)
+                        return WobbleAssets.WhiteBox;
+
+                    using (var stream = new MemoryStream(data))
+                        return Texture2D.FromStream(gd, stream);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, LogType.Runtime);
+                    return CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+                }
+            }
+
+            Texture2D result = null;
+            var done = new ManualResetEventSlim(false);
+            GameBase.Game.ScheduleRenderTargetDraw(() =>
+            {
+                try
+                {
+                    var gd = GameBase.Game?.GraphicsDevice;
+                    if (gd == null || gd.IsDisposed)
+                        return;
+
+                    using (var stream = new MemoryStream(data))
+                        result = Texture2D.FromStream(gd, stream);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, LogType.Runtime);
+                    result = CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+                }
+                finally
+                {
+                    try { done.Set(); } catch (ObjectDisposedException) { }
+                }
+            });
+            done.Wait(5000);
+            if (done.IsSet)
+                done.Dispose();
+
+            return result ?? WobbleAssets.WhiteBox;
+        }
+
+        public static Texture2D LoadTexture2D(byte[] data) => LoadTexture2DFromBytesSafe(data);
+
+        /// <summary>
+        ///     Loads a Texture2D from a stream
+        /// </summary>
+        /// <param name="s"></param>
+        /// <returns></returns>
+        public static Texture2D LoadTexture2D(Stream s)
+        {
+            if (s == null)
+                return CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+
+            if (!ShouldDispatchToGlThread())
+            {
+                try
+                {
+                    var gd = GameBase.Game?.GraphicsDevice;
+                    if (gd == null || gd.IsDisposed)
+                        return WobbleAssets.WhiteBox;
+
+                    return Texture2D.FromStream(gd, s);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, LogType.Runtime);
+                    return CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+                }
+            }
+
+            using (var ms = new MemoryStream())
+            {
+                s.CopyTo(ms);
+                return LoadTexture2DFromBytesSafe(ms.ToArray());
+            }
+        }
+
+        /// <summary>
+        ///     Loads an embedded resource from a resource manager
+        /// </summary>
+        /// <param name="rm"></param>
+        /// <param name="name"></param>
+        /// <returns></returns>
+        public static Texture2D LoadTexture2D(ResourceManager rm, string name) => LoadTexture2D(GetResource(rm, name));
+
+        /// <summary>
+        ///     Loads a spritesheet in from a texture 2d given the number of rows and columns.
+        /// </summary>
+        /// <param name="tex"></param>
+        /// <param name="rows"></param>
+        /// <param name="columns"></param>
+        /// <returns></returns>
+        public static List<Texture2D> LoadSpritesheetFromTexture(Texture2D tex, int rows, int columns)
+        {
+            List<Texture2D> ExtractFrames()
+            {
+                var frames = new List<Texture2D>();
+                var gd = GameBase.Game?.GraphicsDevice;
+                if (tex == null || tex.IsDisposed || rows <= 0 || columns <= 0 || gd == null || gd.IsDisposed)
+                {
+                    frames.Add(CreateFallbackTexture(gd));
+                    return frames;
+                }
+
+                var imgWidth = Math.Max(1, tex.Width / columns);
+                var imgHeight = Math.Max(1, tex.Height / rows);
+
+                for (var i = 0; i < rows * columns; i++)
+                {
+                    var row = i / columns;
+                    var column = i % columns;
+
+                    var sourceRect = new Rectangle(imgWidth * column, imgHeight * row, imgWidth, imgHeight);
+                    var cropTexture = new Texture2D(gd, sourceRect.Width, sourceRect.Height);
+                    var data = new Color[sourceRect.Width * sourceRect.Height];
+                    tex.GetData(0, sourceRect, data, 0, data.Length);
+                    cropTexture.SetData(data);
+
+                    frames.Add(cropTexture);
+                }
+
+                return frames;
+            }
+
+            if (!ShouldDispatchToGlThread())
+                return ExtractFrames();
+
+            List<Texture2D> glFrames = null;
+            var done = new ManualResetEventSlim(false);
+            GameBase.Game.ScheduleRenderTargetDraw(() =>
+            {
+                try
+                {
+                    glFrames = ExtractFrames();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, LogType.Runtime);
+                }
+                finally
+                {
+                    try { done.Set(); } catch (ObjectDisposedException) { }
+                }
+            });
+            done.Wait(5000);
+            if (done.IsSet)
+                done.Dispose();
+
+            return glFrames ?? new List<Texture2D> { WobbleAssets.WhiteBox };
+        }"""
+        assert old_al_methods in alt, "AssetLoader methods anchor missing"
+        alt = alt.replace(old_al_methods, new_al_methods, 1)
+
+        old_al_file = """        public static Texture2D LoadTexture2DFromFile(string path)
+        {
+            using (var fileStream = new FileStream(path, FileMode.Open, FileAccess.Read))
+            {
+                return Texture2D.FromStream(GameBase.Game.GraphicsDevice, fileStream);
+            }
+        }"""
+        new_al_file = """        public static Texture2D LoadTexture2DFromFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    return CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+
+                var bytes = File.ReadAllBytes(path);
+                return LoadTexture2DFromBytesSafe(bytes);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, LogType.Runtime);
+                return CreateFallbackTexture(GameBase.Game?.GraphicsDevice);
+            }
+        }"""
+        assert old_al_file in alt, "AssetLoader LoadTexture2DFromFile anchor missing"
+        alt = alt.replace(old_al_file, new_al_file, 1)
+        al_cs.write_text(alt, encoding="utf-8")
+
+th2_cs = root / "Wobble" / "Wobble" / "Scheduling" / "TaskHandler.cs"
+if th2_cs.is_file():
+    th2t = th2_cs.read_text(encoding="utf-8-sig")
+    if "_disposed" not in th2t:
+        old_th_lock = """        private readonly object _lock = new object();"""
+        new_th_lock = """        private readonly object _lock = new object();
+        private bool _disposed;"""
+        assert old_th_lock in th2t, "TaskHandler _lock anchor missing"
+        th2t = th2t.replace(old_th_lock, new_th_lock, 1)
+
+        old_th_run = """            lock (_lock)
+            {
+                Source.Cancel();
+                Source.Dispose();
+                Source = new CancellationTokenSource();
+
+                IsCompleted = false;
+                IsCancelled = false;
+                IsRunning = true;
+            }"""
+        new_th_run = """            CancellationToken token;
+            lock (_lock)
+            {
+                if (_disposed)
+                    return CancellationToken.None;
+
+                try
+                {
+                    Source.Cancel();
+                    Source.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                Source = new CancellationTokenSource();
+
+                IsCompleted = false;
+                IsCancelled = false;
+                IsRunning = true;
+                token = Source.Token;
+            }"""
+        assert old_th_run in th2t, "TaskHandler Run lock anchor missing"
+        th2t = th2t.replace(old_th_run, new_th_run, 1)
+        th2t = th2t.replace("\n            var token = Source.Token;\n", "\n", 1)
+
+        old_th_cancel = """        public void Cancel()
+        {
+            lock (_lock)
+            {
+                Source.Cancel();
+                IsCancelled = true;
+                IsRunning = false;
+            }
+        }"""
+        new_th_cancel = """        public void Cancel()
+        {
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
+
+                try { Source.Cancel(); } catch (ObjectDisposedException) { }
+                IsCancelled = true;
+                IsRunning = false;
+            }
+        }"""
+        assert old_th_cancel in th2t, "TaskHandler Cancel anchor missing"
+        th2t = th2t.replace(old_th_cancel, new_th_cancel, 1)
+
+        old_th_disp = """        public void Dispose()
+        {
+            lock (_lock)
+            {
+                Source.Cancel();
+                Source.Dispose();
+                OnCompleted = null;
+                OnCancelled = null;
+            }
+        }"""
+        new_th_disp = """        public void Dispose()
+        {
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                try { Source.Cancel(); } catch (ObjectDisposedException) { }
+                try { Source.Dispose(); } catch (ObjectDisposedException) { }
+                OnCompleted = null;
+                OnCancelled = null;
+            }
+        }"""
+        assert old_th_disp in th2t, "TaskHandler Dispose anchor missing"
+        th2t = th2t.replace(old_th_disp, new_th_disp, 1)
+        th2_cs.write_text(th2t, encoding="utf-8")
+
+cfg_cs = root / "Quaver.Shared" / "Config" / "ConfigManager.cs"
+if cfg_cs.is_file():
+    cfgt = cfg_cs.read_text(encoding="utf-8-sig")
+    old_fps_cfg = 'FpsLimiterType = ReadValue(@"FpsLimiterType", FpsLimitType.Unlimited, data);'
+    new_fps_cfg = 'FpsLimiterType = ReadValue(@"FpsLimiterType", global::System.OperatingSystem.IsAndroid() ? FpsLimitType.Vsync : FpsLimitType.Unlimited, data);'
+    if old_fps_cfg in cfgt:
+        cfgt = cfgt.replace(old_fps_cfg, new_fps_cfg, 1)
+        cfg_cs.write_text(cfgt, encoding="utf-8")
+
+skm_cs = root / "Quaver.Shared" / "Skinning" / "SkinManager.cs"
+if skm_cs.is_file():
+    skmt = skm_cs.read_text(encoding="utf-8-sig")
+    old_watch = """        public static void StartWatching()
+        {
+            if (!ConfigManager.ReloadSkinOnChange.Value)
+                return;"""
+    new_watch = """        public static void StartWatching()
+        {
+            if (global::System.OperatingSystem.IsAndroid())
+                return;
+
+            if (!ConfigManager.ReloadSkinOnChange.Value)
+                return;"""
+    if old_watch in skmt:
+        skmt = skmt.replace(old_watch, new_watch, 1)
+        skm_cs.write_text(skmt, encoding="utf-8")
+
+# 29) Song Select & Multi-screen BackgroundHelper + FilterPanelBanner + DrawableBanner + AudioEngine thread-safety
+bh_cs = root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundHelper.cs"
+if bh_cs.is_file():
+    bht = bh_cs.read_text(encoding="utf-8-sig")
+    if "BannerQueueLock" not in bht:
+        old_bh_fields = """        private static CancellationTokenSource Source { get; set; }"""
+        new_bh_fields = """        private static CancellationTokenSource Source { get; set; }
+
+        private static readonly object BackgroundLoadLock = new object();
+
+        private static readonly object BannerQueueLock = new object();
+
+        private const int MaxBannersPerTick = 3;"""
+        assert old_bh_fields in bht, "BackgroundHelper Source field anchor missing"
+        bht = bht.replace(old_bh_fields, new_bh_fields, 1)
+
+        old_bh_load = """        public static void Load(Map map) => ThreadScheduler.Run(async () =>
+        {
+            try
+            {
+                Source.Cancel();
+                Source.Dispose();
+                Source = new CancellationTokenSource();
+
+                Map = map;
+                var token = Source.Token;
+
+                token.ThrowIfCancellationRequested();
+
+                var oldRawTexture = RawTexture;
+                var path = GetLoadPath(map);
+
+                if (RawTexture != null && RawTexturePath == path && !RawTexture.IsDisposed)
+                {
+                    Loaded?.Invoke(typeof(BackgroundHelper), new BackgroundLoadedEventArgs(map, RawTexture));
+                    return;
+                }
+
+                var tex = File.Exists(path) ? AssetLoader.LoadTexture2DFromFile(path) : UserInterface.MenuBackgroundRaw;
+                RawTexture = tex;
+                RawTexturePath = path;
+
+                token.ThrowIfCancellationRequested();
+
+                Loaded?.Invoke(typeof(BackgroundHelper), new BackgroundLoadedEventArgs(map, tex));
+
+                lock (TextureManager.Textures)
+                {
+                    if (oldRawTexture != null && oldRawTexture != UserInterface.MenuBackgroundRaw)
+                    {
+                        oldRawTexture?.Dispose();
+                    }
+                }
+            }
+            catch (OperationCanceledException e)
+            {
+                // ignored
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+            }
+        });"""
+        new_bh_load = """        public static void Load(Map map) => ThreadScheduler.Run(() =>
+        {
+            try
+            {
+                CancellationToken token;
+                lock (BackgroundLoadLock)
+                {
+                    try
+                    {
+                        Source?.Cancel();
+                        Source?.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+
+                    Source = new CancellationTokenSource();
+                    Map = map;
+                    token = Source.Token;
+                }
+
+                token.ThrowIfCancellationRequested();
+
+                var path = GetLoadPath(map);
+                var currentTex = RawTexture;
+                if (currentTex != null && RawTexturePath == path && !currentTex.IsDisposed)
+                {
+                    void NotifyCached()
+                    {
+                        if (!token.IsCancellationRequested && !currentTex.IsDisposed)
+                            Loaded?.Invoke(typeof(BackgroundHelper), new BackgroundLoadedEventArgs(map, currentTex));
+                    }
+
+                    if (GameBase.Game != null)
+                        GameBase.Game.ScheduleRenderTargetDraw(NotifyCached);
+                    else
+                        NotifyCached();
+                    return;
+                }
+
+                var tex = !string.IsNullOrEmpty(path) && File.Exists(path)
+                    ? AssetLoader.LoadTexture2DFromFile(path)
+                    : UserInterface.MenuBackgroundRaw;
+
+                if (token.IsCancellationRequested)
+                {
+                    if (tex != null && tex != UserInterface.MenuBackgroundRaw && tex != WobbleAssets.WhiteBox && !tex.IsDisposed)
+                    {
+                        if (GameBase.Game != null)
+                            GameBase.Game.ScheduleRenderTargetDraw(() => { if (!tex.IsDisposed) tex.Dispose(); });
+                        else
+                            tex.Dispose();
+                    }
+                    return;
+                }
+
+                void CommitOnGlThread()
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        if (tex != null && tex != UserInterface.MenuBackgroundRaw && tex != WobbleAssets.WhiteBox && !tex.IsDisposed)
+                            tex.Dispose();
+                        return;
+                    }
+
+                    var previousRaw = RawTexture;
+                    RawTexture = tex;
+                    RawTexturePath = path;
+
+                    Loaded?.Invoke(typeof(BackgroundHelper), new BackgroundLoadedEventArgs(map, tex));
+
+                    lock (TextureManager.Textures)
+                    {
+                        if (previousRaw != null &&
+                            previousRaw != tex &&
+                            previousRaw != UserInterface.MenuBackgroundRaw &&
+                            previousRaw != WobbleAssets.WhiteBox &&
+                            !previousRaw.IsDisposed)
+                        {
+                            previousRaw.Dispose();
+                        }
+                    }
+                }
+
+                if (GameBase.Game != null)
+                    GameBase.Game.ScheduleRenderTargetDraw(CommitOnGlThread);
+                else
+                    CommitOnGlThread();
+            }
+            catch (OperationCanceledException)
+            {
+                // ignored
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+            }
+        });"""
+        assert old_bh_load in bht, "BackgroundHelper Load anchor missing"
+        bht = bht.replace(old_bh_load, new_bh_load, 1)
+
+        old_bh_banners = """        private static void LoadBanners()
+        {
+            while (true)
+            {
+                Thread.Sleep(100);
+
+                if (MapsetBannersToLoad.Count == 0 && PlaylistBannersToLoad.Count == 0)
+                    continue;
+
+                LoadAllMapsetBanners();
+                LoadAllPlaylistBanners();
+            }
+        }
+
+
+        /// <summary>
+        ///     Loads a background banner to use during song select
+        /// </summary>
+        /// <param name="mapset"></param>
+        public static void LoadMapsetBanner(Mapset mapset)
+        {
+            MapsetBannersToLoad.Add(mapset);
+        }
+
+        /// <summary>
+        ///     Loads a playlist banner into the game
+        /// </summary>
+        /// <param name="playlist"></param>
+        public static void LoadPlaylistBanner(Playlist playlist)
+        {
+            PlaylistBannersToLoad.Add(playlist);
+        }"""
+        new_bh_banners = """        private static void LoadBanners()
+        {
+            while (true)
+            {
+                try
+                {
+                    Thread.Sleep(100);
+
+                    bool hasWork;
+                    lock (BannerQueueLock)
+                        hasWork = MapsetBannersToLoad.Count > 0 || PlaylistBannersToLoad.Count > 0;
+
+                    if (!hasWork)
+                        continue;
+
+                    LoadAllMapsetBanners();
+                    LoadAllPlaylistBanners();
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, LogType.Runtime);
+                }
+            }
+        }
+
+        /// <summary>
+        ///     Loads a background banner to use during song select
+        /// </summary>
+        /// <param name="mapset"></param>
+        public static void LoadMapsetBanner(Mapset mapset)
+        {
+            if (mapset == null || string.IsNullOrEmpty(mapset.Directory))
+                return;
+
+            lock (BannerQueueLock)
+            {
+                if (MapsetBanners.ContainsKey(mapset.Directory) || MapsetBannersToLoad.Contains(mapset))
+                    return;
+
+                MapsetBannersToLoad.Add(mapset);
+            }
+        }
+
+        /// <summary>
+        ///     Loads a playlist banner into the game
+        /// </summary>
+        /// <param name="playlist"></param>
+        public static void LoadPlaylistBanner(Playlist playlist)
+        {
+            if (playlist == null)
+                return;
+
+            lock (BannerQueueLock)
+            {
+                if (PlaylistBanners.ContainsKey(playlist.Id.ToString()) || PlaylistBannersToLoad.Contains(playlist))
+                    return;
+
+                PlaylistBannersToLoad.Add(playlist);
+            }
+        }"""
+        assert old_bh_banners in bht, "BackgroundHelper LoadBanners anchor missing"
+        bht = bht.replace(old_bh_banners, new_bh_banners, 1)
+
+        old_bh_all = """        private static void LoadAllMapsetBanners()
+        {
+            if (MapsetBannersToLoad.Count == 0)
+                return;
+
+            var bannersToRemove = new List<Mapset>();
+
+            for (var i = 0; i < MapsetBannersToLoad.Count; i++)
+            {
+                var mapset = MapsetBannersToLoad[i];
+
+                // Give custom banners first priority
+                var bannerExists = true;
+
+                var path = MapManager.GetMapsetBannerPath(mapset);
+
+                // Give map backgrounds second priority
+                if (!File.Exists(path))
+                {
+                    path = MapManager.GetBackgroundPath(mapset.Maps.First());
+                    bannerExists = false;
+                }
+
+                if (!File.Exists(path))
+                {
+                    AddBanner(DefaultBanner, mapset);
+                    bannersToRemove.Add(mapset);
+                    continue;
+                }
+
+                // Custom banners already have the final banner dimensions, so they can be used directly.
+                if (bannerExists)
+                {
+                    AddBanner(LoadBannerTexture(path), mapset);
+                    bannersToRemove.Add(mapset);
+                    continue;
+                }
+
+                CreateBanner(path, mapset);
+
+                bannersToRemove.Add(mapset);
+            }
+
+            for (var i = 0; i < bannersToRemove.Count; i++)
+                MapsetBannersToLoad.Remove(bannersToRemove[i]);
+        }
+
+        /// <summary>
+        ///     Responsible for loading all playlist banners
+        /// </summary>
+        private static void LoadAllPlaylistBanners()
+        {
+            if (PlaylistBannersToLoad.Count == 0)
+                return;
+
+            var bannersToRemove = new List<Playlist>();
+
+            for (var i = 0; i < PlaylistBannersToLoad.Count; i++)
+            {
+                var playlist = PlaylistBannersToLoad[i];
+
+                // Give custom banners first priority
+                var bannerExists = true;
+
+                var extensions = new[] { ".png", ".jpg", ".jpg" };
+
+                var path = "";
+
+                foreach (var ext in extensions)
+                {
+                    path = $"{ConfigManager.DataDirectory.Value}/playlists/{playlist.Id}{ext}";
+
+                    if (File.Exists(path))
+                        break;
+                }
+
+                // Give map backgrounds second priority
+                if (playlist.PlaylistGame == MapGame.Etterna || !File.Exists(path))
+                {
+                    if (playlist.Maps.Count != 0)
+                    {
+                        path = MapManager.GetBackgroundPath(playlist.Maps.First()).Replace("//", "/");
+                        bannerExists = false;
+                    }
+                }
+
+                if (!File.Exists(path))
+                {
+                    AddBanner(DefaultBanner, playlist);
+                    bannersToRemove.Add(playlist);
+                    continue;
+                }
+
+                // Custom banners already have the final banner dimensions, so they can be used directly.
+                if (bannerExists)
+                {
+                    AddBanner(LoadBannerTexture(path), playlist);
+                    bannersToRemove.Add(playlist);
+                    continue;
+                }
+
+                CreateBanner(path, playlist);
+                bannersToRemove.Add(playlist);
+            }
+
+            for (var i = 0; i < bannersToRemove.Count; i++)
+                PlaylistBannersToLoad.Remove(bannersToRemove[i]);
+        }
+
+        /// <summary>
+        ///     Makes and creates a banner to use for song select/playlists
+        /// </summary>
+        /// <param name="path"></param>
+        /// <param name="mapset"></param>
+        private static void CreateBanner(string path, Mapset mapset) => CreateBanner(path, banner => AddBanner(banner, mapset));
+
+        /// <summary>
+        ///     Makes and creates a banner to use for playlists
+        /// </summary>
+        /// <param name="path"></param>
+        /// <param name="playlist"></param>
+        private static void CreateBanner(string path, Playlist playlist) => CreateBanner(path, banner => AddBanner(banner, playlist));
+
+        private static void CreateBanner(string path, Action<Texture2D> addBanner)
+        {
+            var bannerData = CreateBannerData(path);
+
+            if (bannerData == null)
+            {
+                addBanner(DefaultBanner);
+                return;
+            }
+
+            GameBase.Game.ScheduleRenderTargetDraw(() =>
+            {
+                try
+                {
+                    addBanner(AssetLoader.LoadTexture2D(bannerData));
+                }
+                catch (Exception e)
+                {
+                    addBanner(DefaultBanner);
+                    Logger.Error(e, LogType.Runtime);
+                }
+            });
+        }
+
+        private static Texture2D LoadBannerTexture(string path)
+        {
+            try
+            {
+                return AssetLoader.LoadTexture2DFromFile(path);
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+                return DefaultBanner;
+            }
+        }
+
+        private static byte[] CreateBannerData(string path)
+        {
+            try
+            {
+                using (var source = SKImage.FromEncodedData(path))
+                using (var surface = SKSurface.Create(new SKImageInfo(BannerWidth, BannerHeight, SKColorType.Rgba8888, SKAlphaType.Premul)))
+                using (var paint = new SKPaint { IsAntialias = true })
+                {
+                    if (source == null || surface == null)
+                        return null;
+
+                    surface.Canvas.Clear(SKColors.Transparent);
+                    surface.Canvas.DrawImage(source, new SKRect(0, -ResizedBannerCropY, ResizedBannerWidth, ResizedBannerHeight - ResizedBannerCropY), new SKSamplingOptions(SKFilterMode.Linear), paint);
+                    surface.Canvas.Flush();
+
+                    using (var image = surface.Snapshot())
+                    using (var data = image.Encode(SKEncodedImageFormat.Png, 100))
+                        return data?.ToArray();
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+                return null;
+            }
+        }
+
+        private static void AddBanner(Texture2D banner, Mapset mapset)
+        {
+            if (MapsetBanners.TryGetValue(mapset.Directory, out var existingBanner))
+            {
+                DisposeDuplicateBanner(banner, existingBanner);
+                banner = existingBanner;
+            }
+            else
+            {
+                MapsetBanners.Add(mapset.Directory, banner);
+            }
+
+            BannerLoaded?.Invoke(typeof(BackgroundHelper), new BannerLoadedEventArgs(mapset, banner));
+        }
+
+        private static void AddBanner(Texture2D banner, Playlist playlist)
+        {
+            var playlistKey = playlist.Id.ToString();
+
+            if (PlaylistBanners.TryGetValue(playlistKey, out var existingPlaylistBanner))
+            {
+                DisposeDuplicateBanner(banner, existingPlaylistBanner);
+                banner = existingPlaylistBanner;
+            }
+            else
+            {
+                PlaylistBanners.Add(playlistKey, banner);
+            }
+
+            BannerLoaded?.Invoke(typeof(BackgroundHelper), new BannerLoadedEventArgs(playlist, banner));
+        }
+
+        private static void DisposeDuplicateBanner(Texture2D banner, Texture2D existingBanner)
+        {
+            if (banner != existingBanner && banner != DefaultBanner && !banner.IsDisposed)
+                banner.Dispose();
+        }"""
+        new_bh_all = """        private static void LoadAllMapsetBanners()
+        {
+            List<Mapset> batch;
+            lock (BannerQueueLock)
+            {
+                if (MapsetBannersToLoad.Count == 0)
+                    return;
+
+                var count = Math.Min(MaxBannersPerTick, MapsetBannersToLoad.Count);
+                batch = MapsetBannersToLoad.GetRange(0, count);
+                MapsetBannersToLoad.RemoveRange(0, count);
+            }
+
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var mapset = batch[i];
+                if (mapset?.Maps == null || mapset.Maps.Count == 0 || string.IsNullOrEmpty(mapset.Directory))
+                    continue;
+
+                var bannerExists = true;
+                var path = MapManager.GetMapsetBannerPath(mapset);
+
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    var firstMap = mapset.Maps.FirstOrDefault();
+                    path = firstMap != null ? MapManager.GetBackgroundPath(firstMap) : "";
+                    bannerExists = false;
+                }
+
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    AddBanner(DefaultBanner, mapset);
+                    continue;
+                }
+
+                if (bannerExists)
+                {
+                    AddBanner(LoadBannerTexture(path), mapset);
+                    continue;
+                }
+
+                CreateBanner(path, mapset);
+            }
+        }
+
+        /// <summary>
+        ///     Responsible for loading all playlist banners
+        /// </summary>
+        private static void LoadAllPlaylistBanners()
+        {
+            List<Playlist> batch;
+            lock (BannerQueueLock)
+            {
+                if (PlaylistBannersToLoad.Count == 0)
+                    return;
+
+                var count = Math.Min(MaxBannersPerTick, PlaylistBannersToLoad.Count);
+                batch = PlaylistBannersToLoad.GetRange(0, count);
+                PlaylistBannersToLoad.RemoveRange(0, count);
+            }
+
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var playlist = batch[i];
+                if (playlist == null)
+                    continue;
+
+                var bannerExists = true;
+                var extensions = new[] { ".png", ".jpg" };
+                var path = "";
+
+                foreach (var ext in extensions)
+                {
+                    path = $"{ConfigManager.DataDirectory.Value}/playlists/{playlist.Id}{ext}";
+                    if (File.Exists(path))
+                        break;
+                }
+
+                if (playlist.PlaylistGame == MapGame.Etterna || string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    if (playlist.Maps != null && playlist.Maps.Count != 0)
+                    {
+                        path = MapManager.GetBackgroundPath(playlist.Maps.First()).Replace("//", "/");
+                        bannerExists = false;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    AddBanner(DefaultBanner, playlist);
+                    continue;
+                }
+
+                if (bannerExists)
+                {
+                    AddBanner(LoadBannerTexture(path), playlist);
+                    continue;
+                }
+
+                CreateBanner(path, playlist);
+            }
+        }
+
+        private static void CreateBanner(string path, Mapset mapset) => CreateBanner(path, banner => AddBanner(banner, mapset));
+
+        private static void CreateBanner(string path, Playlist playlist) => CreateBanner(path, banner => AddBanner(banner, playlist));
+
+        private static void CreateBanner(string path, Action<Texture2D> addBanner)
+        {
+            var bannerPixels = CreateBannerData(path);
+
+            if (bannerPixels == null)
+            {
+                addBanner(DefaultBanner);
+                return;
+            }
+
+            if (GameBase.Game == null)
+            {
+                addBanner(DefaultBanner);
+                return;
+            }
+
+            GameBase.Game.ScheduleRenderTargetDraw(() =>
+            {
+                try
+                {
+                    var gd = GameBase.Game?.GraphicsDevice;
+                    if (gd == null || gd.IsDisposed)
+                    {
+                        addBanner(DefaultBanner);
+                        return;
+                    }
+
+                    var tex = new Texture2D(gd, BannerWidth, BannerHeight, false, SurfaceFormat.Color);
+                    tex.SetData(bannerPixels);
+                    addBanner(tex);
+                }
+                catch (Exception e)
+                {
+                    addBanner(DefaultBanner);
+                    Logger.Error(e, LogType.Runtime);
+                }
+            });
+        }
+
+        private static Texture2D LoadBannerTexture(string path)
+        {
+            try
+            {
+                return AssetLoader.LoadTexture2DFromFile(path);
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+                return DefaultBanner;
+            }
+        }
+
+        private static byte[] CreateBannerData(string path)
+        {
+            try
+            {
+                using (var source = SKImage.FromEncodedData(path))
+                using (var surface = SKSurface.Create(new SKImageInfo(BannerWidth, BannerHeight, SKColorType.Rgba8888, SKAlphaType.Premul)))
+                using (var paint = new SKPaint { IsAntialias = true })
+                {
+                    if (source == null || surface == null)
+                        return null;
+
+                    surface.Canvas.Clear(SKColors.Transparent);
+                    surface.Canvas.DrawImage(source, new SKRect(0, -ResizedBannerCropY, ResizedBannerWidth, ResizedBannerHeight - ResizedBannerCropY), new SKSamplingOptions(SKFilterMode.Linear), paint);
+                    surface.Canvas.Flush();
+
+                    using (var pixmap = surface.PeekPixels())
+                    {
+                        if (pixmap == null)
+                            return null;
+
+                        var ptr = pixmap.GetPixels();
+                        if (ptr == IntPtr.Zero || pixmap.RowBytes != BannerWidth * 4)
+                            return null;
+
+                        var bytes = new byte[BannerWidth * BannerHeight * 4];
+                        global::System.Runtime.InteropServices.Marshal.Copy(ptr, bytes, 0, bytes.Length);
+                        return bytes;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+                return null;
+            }
+        }
+
+        private static void AddBanner(Texture2D banner, Mapset mapset)
+        {
+            void Commit()
+            {
+                if (mapset == null || string.IsNullOrEmpty(mapset.Directory))
+                    return;
+
+                var targetBanner = banner ?? DefaultBanner;
+                lock (BannerQueueLock)
+                {
+                    if (MapsetBanners.TryGetValue(mapset.Directory, out var existingBanner))
+                    {
+                        DisposeDuplicateBanner(targetBanner, existingBanner);
+                        targetBanner = existingBanner;
+                    }
+                    else
+                    {
+                        MapsetBanners[mapset.Directory] = targetBanner;
+                    }
+                }
+
+                BannerLoaded?.Invoke(typeof(BackgroundHelper), new BannerLoadedEventArgs(mapset, targetBanner));
+            }
+
+            var game = GameBase.Game;
+            if (game != null && game.MainThreadId != 0 && Thread.CurrentThread.ManagedThreadId != game.MainThreadId)
+                game.ScheduleRenderTargetDraw(Commit);
+            else
+                Commit();
+        }
+
+        private static void AddBanner(Texture2D banner, Playlist playlist)
+        {
+            void Commit()
+            {
+                if (playlist == null)
+                    return;
+
+                var playlistKey = playlist.Id.ToString();
+                var targetBanner = banner ?? DefaultBanner;
+                lock (BannerQueueLock)
+                {
+                    if (PlaylistBanners.TryGetValue(playlistKey, out var existingPlaylistBanner))
+                    {
+                        DisposeDuplicateBanner(targetBanner, existingPlaylistBanner);
+                        targetBanner = existingPlaylistBanner;
+                    }
+                    else
+                    {
+                        PlaylistBanners[playlistKey] = targetBanner;
+                    }
+                }
+
+                BannerLoaded?.Invoke(typeof(BackgroundHelper), new BannerLoadedEventArgs(playlist, targetBanner));
+            }
+
+            var game = GameBase.Game;
+            if (game != null && game.MainThreadId != 0 && Thread.CurrentThread.ManagedThreadId != game.MainThreadId)
+                game.ScheduleRenderTargetDraw(Commit);
+            else
+                Commit();
+        }
+
+        private static void DisposeDuplicateBanner(Texture2D banner, Texture2D existingBanner)
+        {
+            if (banner != null && banner != existingBanner && banner != DefaultBanner && banner != WobbleAssets.WhiteBox && !banner.IsDisposed)
+                banner.Dispose();
+        }"""
+        assert old_bh_all in bht, "BackgroundHelper LoadAllMapsetBanners/CreateBannerData anchor missing"
+        bht = bht.replace(old_bh_all, new_bh_all, 1)
+        bh_cs.write_text(bht, encoding="utf-8")
+
+fpb_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "FilterPanel" / "FilterPanelBanner.cs"
+if fpb_cs.is_file():
+    fpbt = fpb_cs.read_text(encoding="utf-8-sig")
+    old_fpb = """        private void OnBackgroundLoaded(object sender, BackgroundLoadedEventArgs e)
+        {
+            if (MapManager.Selected?.Value != e.Map)
+                return;
+
+            lock (Background.Image)
+                Background.Image = e.Texture;
+
+            FadeIn();
+        }"""
+    new_fpb = """        private void OnBackgroundLoaded(object sender, BackgroundLoadedEventArgs e)
+        {
+            if (IsDisposed || Background == null || Background.IsDisposed)
+                return;
+
+            if (MapManager.Selected?.Value != e.Map || e.Texture == null || e.Texture.IsDisposed)
+                return;
+
+            Background.Image = e.Texture;
+            FadeIn();
+        }"""
+    if old_fpb in fpbt:
+        fpbt = fpbt.replace(old_fpb, new_fpb, 1)
+        fpb_cs.write_text(fpbt, encoding="utf-8")
+
+dbn_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Mapsets" / "DrawableBanner.cs"
+if dbn_cs.is_file():
+    dbnt = dbn_cs.read_text(encoding="utf-8-sig")
+    old_dbn_map = """            // The map is already loaded, so just use it.
+            if (BackgroundHelper.MapsetBanners.ContainsKey(Mapset.Item.Directory))
+            {
+                var tex = BackgroundHelper.MapsetBanners[Mapset.Item.Directory];
+                HandleFade(tex);
+                return;
+            }"""
+    new_dbn_map = """            if (Mapset?.Item == null || string.IsNullOrEmpty(Mapset.Item.Directory))
+            {
+                MakeInvisible();
+                return;
+            }
+
+            // The map is already loaded, so just use it.
+            if (BackgroundHelper.MapsetBanners.TryGetValue(Mapset.Item.Directory, out var tex) && tex != null && !tex.IsDisposed)
+            {
+                HandleFade(tex);
+                return;
+            }"""
+    if old_dbn_map in dbnt:
+        dbnt = dbnt.replace(old_dbn_map, new_dbn_map, 1)
+        old_dbn_pl = """            // The map is already loaded, so just use it.
+            if (BackgroundHelper.PlaylistBanners.ContainsKey(Playlist.Id.ToString()))
+            {
+                var tex = BackgroundHelper.PlaylistBanners[Playlist.Id.ToString()];
+                HandleFade(tex);
+                return;
+            }"""
+        new_dbn_pl = """            if (Playlist == null)
+            {
+                MakeInvisible();
+                return;
+            }
+
+            // The map is already loaded, so just use it.
+            if (BackgroundHelper.PlaylistBanners.TryGetValue(Playlist.Id.ToString(), out var tex) && tex != null && !tex.IsDisposed)
+            {
+                HandleFade(tex);
+                return;
+            }"""
+        if old_dbn_pl in dbnt:
+            dbnt = dbnt.replace(old_dbn_pl, new_dbn_pl, 1)
+        dbn_cs.write_text(dbnt, encoding="utf-8")
+
+ae_cs = root / "Quaver.Shared" / "Audio" / "AudioEngine.cs"
+if ae_cs.is_file():
+    aet = ae_cs.read_text(encoding="utf-8-sig")
+    if "SourceLock" not in aet:
+        old_ae_src = """        private static CancellationTokenSource Source { get; set; } = new CancellationTokenSource();
+
+        /// <summary>
+        ///     Loads the track for the currently selected map.
+        /// </summary>
+        public static void LoadCurrentTrack(bool preview = false, int time = 300000)
+        {
+            Source.Cancel();
+            Source.Dispose();
+            Source = new CancellationTokenSource();
+
+            Map = MapManager.Selected.Value;
+            var token = Source.Token;"""
+        new_ae_src = """        private static CancellationTokenSource Source { get; set; } = new CancellationTokenSource();
+
+        private static readonly object SourceLock = new object();
+
+        private static readonly object TrackLock = new object();
+
+        /// <summary>
+        ///     Loads the track for the currently selected map.
+        /// </summary>
+        public static void LoadCurrentTrack(bool preview = false, int time = 300000)
+        {
+            CancellationToken token;
+            lock (SourceLock)
+            {
+                try
+                {
+                    Source.Cancel();
+                    Source.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                Source = new CancellationTokenSource();
+                Map = MapManager.Selected.Value;
+                token = Source.Token;
+            }"""
+        assert old_ae_src in aet, "AudioEngine LoadCurrentTrack anchor missing"
+        aet = aet.replace(old_ae_src, new_ae_src, 1)
+
+        old_ae_prev = """                if (Track != null)
+                {
+                    lock (Track)
+                        LoadCurrentTrack(true);
+                }
+                else
+                {
+                    LoadCurrentTrack(true);
+                }
+
+                if (Track == null)
+                    return;
+
+                lock (Track)
+                {
+                    Track?.Seek(MapManager.Selected.Value.AudioPreviewTime);
+
+                    if (!Track.IsPlaying)
+                        Track?.Play();
+                }"""
+        new_ae_prev = """                lock (TrackLock)
+                {
+                    LoadCurrentTrack(true);
+
+                    if (Track == null || Track.IsDisposed || MapManager.Selected?.Value == null)
+                        return;
+
+                    Track.Seek(MapManager.Selected.Value.AudioPreviewTime);
+
+                    if (!Track.IsPlaying)
+                        Track.Play();
+                }"""
+        assert old_ae_prev in aet, "AudioEngine PlaySelectedTrackAtPreview anchor missing"
+        aet = aet.replace(old_ae_prev, new_ae_prev, 1)
+        ae_cs.write_text(aet, encoding="utf-8")
+
+# 30) Selector de mapas: fluidez de FPS y prevencion de crasheos (Preview lazy, Jukebox, Leaderboard GL-safe, ScrollCache, SpriteTextPlus/Line, DifficultyBar)
+smp2_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Preview" / "SelectMapPreviewContainer.cs"
+if smp2_cs.is_file():
+    smp2t = smp2_cs.read_text(encoding="utf-8-sig")
+    if "ActiveLeftPanel.Value != SelectContainerPanel.MapPreview" in smp2t and "LazyPreviewGuard" not in smp2t:
+        old_on_left = """            if (e.Value != SelectContainerPanel.MapPreview)
+                return;
+
+            ShowTestPlayPrompt();"""
+        new_on_left = """            // LazyPreviewGuard
+            if (e.Value != SelectContainerPanel.MapPreview)
+                return;
+
+            if (LoadedGameplayScreen == null)
+                RunLoadTask();
+
+            ShowTestPlayPrompt();"""
+        assert old_on_left in smp2t, "SelectMapPreviewContainer OnLeftPanelChanged anchor missing"
+        smp2t = smp2t.replace(old_on_left, new_on_left, 1)
+
+        old_run_load = """        protected void RunLoadTask()
+        {
+            var selectedMap = MapManager.Selected.Value;"""
+        new_run_load = """        protected void RunLoadTask()
+        {
+            if (ActiveLeftPanel.Value != SelectContainerPanel.MapPreview)
+                return;
+
+            var selectedMap = MapManager.Selected.Value;"""
+        assert old_run_load in smp2t, "SelectMapPreviewContainer RunLoadTask anchor missing"
+        smp2t = smp2t.replace(old_run_load, new_run_load, 1)
+
+        old_upd_gp = """                if (LoadedGameplayScreen != null)
+                {
+                    var track = Track ?? AudioEngine.Track;
+                    LoadedGameplayScreen.IsPaused = track.IsPaused || track.IsStopped;
+                }"""
+        new_upd_gp = """                if (LoadedGameplayScreen != null)
+                {
+                    var track = Track ?? AudioEngine.Track;
+                    if (track != null && !track.IsDisposed)
+                        LoadedGameplayScreen.IsPaused = track.IsPaused || track.IsStopped;
+                }"""
+        assert old_upd_gp in smp2t, "SelectMapPreviewContainer UpdateGameplayScreen anchor missing"
+        smp2t = smp2t.replace(old_upd_gp, new_upd_gp, 1)
+
+        old_destroy_gp = """            if (screen.Ruleset?.Playfield?.Container != null)
+                screen.Ruleset.Playfield.Container.Parent = null;
+
+            screen.Destroy();"""
+        new_destroy_gp = """            var game = GameBase.Game;
+            if (game != null && game.MainThreadId != 0 && Thread.CurrentThread.ManagedThreadId != game.MainThreadId)
+            {
+                game.ScheduleRenderTargetDraw(() =>
+                {
+                    if (screen.Ruleset?.Playfield?.Container != null)
+                        screen.Ruleset.Playfield.Container.Parent = null;
+
+                    if (!screen.IsDisposed)
+                        screen.Destroy();
+                });
+                return;
+            }
+
+            if (screen.Ruleset?.Playfield?.Container != null)
+                screen.Ruleset.Playfield.Container.Parent = null;
+
+            screen.Destroy();"""
+        assert old_destroy_gp in smp2t, "SelectMapPreviewContainer DestroyLoadedGameplayScreen anchor missing"
+        smp2t = smp2t.replace(old_destroy_gp, new_destroy_gp, 1)
+        smp2_cs.write_text(smp2t, encoding="utf-8")
+
+sj_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "Components" / "SelectJukebox.cs"
+if sj_cs.is_file():
+    sjt = sj_cs.read_text(encoding="utf-8-sig")
+    if "_trackChangeLock" not in sjt:
+        old_sj_hdr = """        private bool PlayFromBeginning { get; set; }"""
+        new_sj_hdr = """        private bool PlayFromBeginning { get; set; }
+
+        private readonly object _trackChangeLock = new object();
+
+        private long _lastKeepPlayingRunTicks;"""
+        assert old_sj_hdr in sjt, "SelectJukebox header anchor missing"
+        sjt = sjt.replace(old_sj_hdr, new_sj_hdr, 1)
+
+        old_sj_keep = """        private void KeepPlayingAudioTrackAtPreview()
+        {
+            if (Screen != null && Screen.Exiting)
+                return;
+
+            if (AudioEngine.Track == null)
+                return;
+
+            if (AudioTrackStoppedInLastFrame && !LoadTrackTask.IsRunning || MapManager.GetAudioPath(AudioEngine.Map) != MapManager.GetAudioPath(MapManager.Selected.Value))
+                LoadTrackTask.Run(0);
+
+            AudioTrackStoppedInLastFrame = AudioEngine.Track.IsDisposed;
+        }"""
+        new_sj_keep = """        private void KeepPlayingAudioTrackAtPreview()
+        {
+            if (Screen != null && Screen.Exiting)
+                return;
+
+            var track = AudioEngine.Track;
+            if (track == null)
+                return;
+
+            var selected = MapManager.Selected?.Value;
+            if (selected == null)
+                return;
+
+            var audioMismatch = MapManager.GetAudioPath(AudioEngine.Map) != MapManager.GetAudioPath(selected);
+            if ((AudioTrackStoppedInLastFrame && !LoadTrackTask.IsRunning) || audioMismatch)
+            {
+                var now = DateTime.UtcNow.Ticks;
+                if (now - _lastKeepPlayingRunTicks >= TimeSpan.TicksPerMillisecond * 750)
+                {
+                    _lastKeepPlayingRunTicks = now;
+                    LoadTrackTask.Run(0);
+                }
+            }
+
+            AudioTrackStoppedInLastFrame = track.IsDisposed;
+        }"""
+        assert old_sj_keep in sjt, "SelectJukebox KeepPlayingAudioTrackAtPreview anchor missing"
+        sjt = sjt.replace(old_sj_keep, new_sj_keep, 1)
+
+        old_sj_changed = """            if (AudioEngine.Track == null)
+                return;
+
+            // On map switch, we want to just stop the track.
+            lock (AudioEngine.Track)
+            {
+                if (LoadTrackTask.IsRunning)
+                    LoadTrackTask.Cancel();
+
+                LoadTrackTask.Run(0);
+            }"""
+        new_sj_changed = """            if (AudioEngine.Track == null)
+                return;
+
+            // On map switch, we want to just stop the track.
+            lock (_trackChangeLock)
+            {
+                _lastKeepPlayingRunTicks = DateTime.UtcNow.Ticks;
+                if (LoadTrackTask.IsRunning)
+                    LoadTrackTask.Cancel();
+
+                LoadTrackTask.Run(0);
+            }"""
+        assert old_sj_changed in sjt, "SelectJukebox OnMapChanged anchor missing"
+        sjt = sjt.replace(old_sj_changed, new_sj_changed, 1)
+        sj_cs.write_text(sjt, encoding="utf-8")
+
+lbc_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Leaderboard" / "LeaderboardContainer.cs"
+if lbc_cs.is_file():
+    lbct = lbc_cs.read_text(encoding="utf-8-sig")
+    if "ScheduleUpdate(() =>" in lbct and "if (token.IsCancellationRequested || MapManager.Selected?.Value != map)" not in lbct:
+        old_lb_set = """            MapManager.Selected.Value.Scores.Value = scores.Scores;
+            ScoresHelper.SetRatingProcessors(MapManager.Selected.Value.Scores.Value);"""
+        new_lb_set = """            if (token.IsCancellationRequested || MapManager.Selected?.Value != map)
+                return scores;
+
+            map.Scores.Value = scores.Scores;
+            ScoresHelper.SetRatingProcessors(map.Scores.Value);"""
+        if old_lb_set in lbct:
+            lbct = lbct.replace(old_lb_set, new_lb_set, 1)
+
+        old_lb_done = """        private void OnFetchedScores(object sender, TaskCompleteEventArgs<Map, FetchedScoreStore> e)
+        {
+            Logger.Debug($"Fetched {e.Result.Scores?.Count} {ConfigManager.LeaderboardSection?.Value} scores for map: {e.Input} | " +
+                         $"Has PB: {e.Result.PersonalBest != null}", LogType.Runtime);
+
+            StopLoading();
+
+            Children.ForEach(x =>
+            {
+                if (x is IFetchedScoreHandler handler)
+                    handler.HandleFetchedScores(e.Input, e.Result);
+            });
+
+            ScoresContainer.HandleFetchedScores(e.Input, e.Result);
+
+            PersonalBestTrophy.ClearAnimations();
+            PersonalBestRank.ClearAnimations();
+
+            // Handle personal best rank
+            if (ConfigManager.LeaderboardSection != null && ConfigManager.LeaderboardSection.Value != LeaderboardType.Local)
+            {
+                var rank = e.Result.Scores?.FindIndex(x => x.Name == e.Result.PersonalBest?.Name);
+
+                if (rank == -1)
+                    return;
+
+                PersonalBestRank.Text = $"#{rank + 1} of Top {e.Result.Scores?.Count}";
+                PersonalBestTrophy.X = -PersonalBestRank.Width - 10;
+
+                const int animTime = 250;
+                PersonalBestTrophy.FadeTo(1, Easing.Linear, animTime);
+                PersonalBestRank.FadeTo(1, Easing.Linear, animTime);
+            }
+        }"""
+        new_lb_done = """        private void OnFetchedScores(object sender, TaskCompleteEventArgs<Map, FetchedScoreStore> e)
+        {
+            if (IsDisposed || e.Result == null)
+                return;
+
+            Logger.Debug($"Fetched {e.Result.Scores?.Count} {ConfigManager.LeaderboardSection?.Value} scores for map: {e.Input} | " +
+                         $"Has PB: {e.Result.PersonalBest != null}", LogType.Runtime);
+
+            ScheduleUpdate(() =>
+            {
+                if (IsDisposed || MapManager.Selected?.Value != e.Input)
+                    return;
+
+                StopLoading();
+
+                for (var i = 0; i < Children.Count; i++)
+                {
+                    if (Children[i] is IFetchedScoreHandler handler)
+                        handler.HandleFetchedScores(e.Input, e.Result);
+                }
+
+                ScoresContainer?.HandleFetchedScores(e.Input, e.Result);
+
+                PersonalBestTrophy?.ClearAnimations();
+                PersonalBestRank?.ClearAnimations();
+
+                // Handle personal best rank
+                if (ConfigManager.LeaderboardSection != null && ConfigManager.LeaderboardSection.Value != LeaderboardType.Local)
+                {
+                    var rank = e.Result.Scores?.FindIndex(x => x.Name == e.Result.PersonalBest?.Name) ?? -1;
+
+                    if (rank < 0)
+                        return;
+
+                    PersonalBestRank.Text = $"#{rank + 1} of Top {e.Result.Scores?.Count}";
+                    PersonalBestTrophy.X = -PersonalBestRank.Width - 10;
+
+                    const int animTime = 250;
+                    PersonalBestTrophy.FadeTo(1, Easing.Linear, animTime);
+                    PersonalBestRank.FadeTo(1, Easing.Linear, animTime);
+                }
+            });
+        }"""
+        if old_lb_done in lbct:
+            lbct = lbct.replace(old_lb_done, new_lb_done, 1)
+        lbc_cs.write_text(lbct, encoding="utf-8")
+
+msc_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Mapsets" / "MapsetScrollContainer.cs"
+if msc_cs.is_file():
+    msct = msc_cs.read_text(encoding="utf-8-sig")
+    old_msc_thresh = "        public double CacheThreshold { get; } = 100;"
+    new_msc_thresh = "        public double CacheThreshold { get; } = global::System.OperatingSystem.IsAndroid() ? 0.25 : 100;"
+    if old_msc_thresh in msct:
+        msct = msct.replace(old_msc_thresh, new_msc_thresh, 1)
+
+    old_msc_speed = """            var deltaY = CurrentY - PreviousY;
+            var speed = Math.Abs(deltaY) / gameTime.ElapsedGameTime.TotalMilliseconds;"""
+    new_msc_speed = """            var deltaY = CurrentY - PreviousY;
+            var elapsedMs = gameTime.ElapsedGameTime.TotalMilliseconds;
+            var speed = elapsedMs > 0 ? Math.Abs(deltaY) / elapsedMs : 0;"""
+    if old_msc_speed in msct:
+        msct = msct.replace(old_msc_speed, new_msc_speed, 1)
+    msc_cs.write_text(msct, encoding="utf-8")
+
+dmc_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Mapsets" / "DrawableMapsetContainer.cs"
+if dmc_cs.is_file():
+    dmct = dmc_cs.read_text(encoding="utf-8-sig")
+    old_dmc_upd = """        public void UpdateContent(Mapset item, int index)
+        {
+            Creator.Text = $"{item.Creator}";"""
+    new_dmc_upd = """        public void UpdateContent(Mapset item, int index)
+        {
+            if (item?.Maps == null || item.Maps.Count == 0)
+                return;
+
+            Creator.Text = $"{item.Creator}";"""
+    if old_dmc_upd in dmct:
+        dmct = dmct.replace(old_dmc_upd, new_dmc_upd, 1)
+        dmc_cs.write_text(dmct, encoding="utf-8")
+
+stp_cs = root / "Wobble" / "Wobble" / "Graphics" / "Sprites" / "Text" / "SpriteTextPlus.cs"
+if stp_cs.is_file():
+    stpt = stp_cs.read_text(encoding="utf-8-sig")
+    old_trunc = """        public void TruncateWithEllipsis(int maxWidth)
+        {
+            var originalText = Text;
+
+            // Multi-line (MaxWidth) + Ellipis truncation
+            if (Children.Count > 1 && Children.All(x => x is SpriteTextPlusLine))
+            {
+                var text = Text;
+
+                Font.FontSize = FontSize;
+                var totalWidth = Font.Store.MeasureString(text).X;
+
+                while (totalWidth > maxWidth)
+                {
+                    text = text.Substring(0, text.Length - 1);
+
+                    Font.FontSize = FontSize;
+                    totalWidth = Font.Store.MeasureString(text).X;
+                }
+
+                Text = text;
+            }
+            // Single line truncation
+            else
+            {
+                while (Width > maxWidth)
+                    Text = Text.Substring(0, Text.Length - 1);
+            }
+
+            if (Text != originalText)
+                Text += "...";
+        }"""
+    new_trunc = """        public void TruncateWithEllipsis(int maxWidth)
+        {
+            if (string.IsNullOrEmpty(Text) || maxWidth <= 0)
+                return;
+
+            var originalText = Text;
+
+            // Multi-line (MaxWidth) + Ellipis truncation
+            if (Children.Count > 1 && Children.All(x => x is SpriteTextPlusLine))
+            {
+                var text = Text;
+
+                Font.FontSize = FontSize;
+                var totalWidth = Font.Store.MeasureString(text).X;
+
+                while (text.Length > 0 && totalWidth > maxWidth)
+                {
+                    text = text.Substring(0, text.Length - 1);
+
+                    Font.FontSize = FontSize;
+                    totalWidth = Font.Store.MeasureString(text).X;
+                }
+
+                if (text != originalText)
+                    Text = text + "...";
+            }
+            // Single line truncation (medir en memoria antes de reconstruir RenderTarget)
+            else
+            {
+                var text = originalText;
+                while (text.Length > 0 && MeasureLineWidth(text) > maxWidth)
+                    text = text.Substring(0, text.Length - 1);
+
+                if (text != originalText)
+                    Text = text + "...";
+            }
+        }"""
+    if old_trunc in stpt:
+        stpt = stpt.replace(old_trunc, new_trunc, 1)
+        stp_cs.write_text(stpt, encoding="utf-8")
+
+stpl_cs = root / "Wobble" / "Wobble" / "Graphics" / "Sprites" / "Text" / "SpriteTextPlusLine.cs"
+if stpl_cs.is_file():
+    stplt = stpl_cs.read_text(encoding="utf-8-sig")
+    old_stpl_cache = """            if (pixelWidth == 0 || pixelHeight == 0)
+            {
+                Visible = false;
+                return;
+            }
+
+            if (RenderTarget != null && !RenderTarget.IsDisposed)
+                RenderTarget?.Dispose();
+
+            RenderTarget = new RenderTarget2D(GameBase.Game.GraphicsDevice, pixelWidth, pixelHeight, false,
+                GameBase.Game.GraphicsDevice.PresentationParameters.BackBufferFormat, DepthFormat.None);
+
+            var graphicsDevice = GameBase.Game.GraphicsDevice;
+            var previousScissorRectangle = graphicsDevice.ScissorRectangle;
+
+            try
+            {
+                graphicsDevice.SetRenderTarget(RenderTarget);
+                graphicsDevice.ScissorRectangle = new Rectangle(0, 0, pixelWidth, pixelHeight);
+                graphicsDevice.Clear(Color.Transparent);
+                _raw.Draw(gameTime);
+                _ = GameBase.Game.TryEndBatch();
+            }
+            finally
+            {
+                graphicsDevice.SetRenderTarget(null);
+                graphicsDevice.ScissorRectangle = previousScissorRectangle;
+            }
+
+            Image = RenderTarget;
+            Visible = true;"""
+    new_stpl_cache = """            var graphicsDevice = GameBase.Game?.GraphicsDevice;
+            if (graphicsDevice == null || graphicsDevice.IsDisposed || pixelWidth <= 0 || pixelHeight <= 0)
+            {
+                Visible = false;
+                return;
+            }
+
+            pixelWidth = Math.Max(1, Math.Min(2048, pixelWidth));
+            pixelHeight = Math.Max(1, Math.Min(2048, pixelHeight));
+
+            if (RenderTarget != null && !RenderTarget.IsDisposed)
+                RenderTarget.Dispose();
+
+            var previousScissorRectangle = graphicsDevice.ScissorRectangle;
+
+            try
+            {
+                RenderTarget = new RenderTarget2D(graphicsDevice, pixelWidth, pixelHeight, false,
+                    graphicsDevice.PresentationParameters.BackBufferFormat, DepthFormat.None);
+
+                graphicsDevice.SetRenderTarget(RenderTarget);
+                graphicsDevice.ScissorRectangle = new Rectangle(0, 0, pixelWidth, pixelHeight);
+                graphicsDevice.Clear(Color.Transparent);
+                _raw.Draw(gameTime);
+                _ = GameBase.Game.TryEndBatch();
+                Image = RenderTarget;
+                Visible = true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, LogType.Runtime);
+                Visible = false;
+            }
+            finally
+            {
+                try { _ = GameBase.Game.TryEndBatch(); } catch { }
+                try { graphicsDevice.SetRenderTarget(null); } catch { }
+                try { graphicsDevice.ScissorRectangle = previousScissorRectangle; } catch { }
+            }"""
+    if old_stpl_cache in stplt:
+        stplt = stplt.replace(old_stpl_cache, new_stpl_cache, 1)
+        stpl_cs.write_text(stplt, encoding="utf-8")
+
+cdbd_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Maps" / "Components" / "Difficulty" / "CachedDifficultyBarDisplay.cs"
+if cdbd_cs.is_file():
+    cdbdt = cdbd_cs.read_text(encoding="utf-8-sig")
+    old_cdbd_ctor = """            var (pixelWidth, pixelHeight) = AbsoluteSize * WindowManager.ScreenScale;
+
+            if (pixelWidth == 0)
+                pixelWidth = 1;
+
+            if (pixelHeight == 0)
+                pixelHeight = 1;
+
+            RenderTarget = new RenderTarget2D(GameBase.Game.GraphicsDevice, (int) pixelWidth, (int) pixelHeight, false,
+                GameBase.Game.GraphicsDevice.PresentationParameters.BackBufferFormat, DepthFormat.None);"""
+    new_cdbd_ctor = """            var (pixelWidth, pixelHeight) = AbsoluteSize * WindowManager.ScreenScale;
+            var rtWidth = Math.Max(1, Math.Min(2048, (int) Math.Ceiling(pixelWidth)));
+            var rtHeight = Math.Max(1, Math.Min(2048, (int) Math.Ceiling(pixelHeight)));
+
+            RenderTarget = new RenderTarget2D(GameBase.Game.GraphicsDevice, rtWidth, rtHeight, false,
+                GameBase.Game.GraphicsDevice.PresentationParameters.BackBufferFormat, DepthFormat.None);"""
+    if old_cdbd_ctor in cdbdt:
+        cdbdt = cdbdt.replace(old_cdbd_ctor, new_cdbd_ctor, 1)
+
+    old_cdbd_cache = """                    if (RenderTarget.IsDisposed)
+                        return;
+
+                    GameBase.Game.TryEndBatch();
+                    GameBase.Game.GraphicsDevice.SetRenderTarget(RenderTarget);
+                    GameBase.Game.GraphicsDevice.Clear(Color.Transparent);
+
+                    DifficultyBar.Draw(new GameTime());
+                    _ = GameBase.Game.TryEndBatch();
+
+                    GameBase.Game.GraphicsDevice.SetRenderTarget(null);
+                    CachedSprite.Image = RenderTarget;
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, LogType.Runtime);
+                }"""
+    new_cdbd_cache = """                    var gd = GameBase.Game?.GraphicsDevice;
+                    if (IsDisposed || RenderTarget == null || RenderTarget.IsDisposed || gd == null || gd.IsDisposed)
+                        return;
+
+                    _ = GameBase.Game.TryEndBatch();
+                    gd.SetRenderTarget(RenderTarget);
+                    gd.Clear(Color.Transparent);
+
+                    DifficultyBar.Draw(new GameTime());
+                    _ = GameBase.Game.TryEndBatch();
+
+                    CachedSprite.Image = RenderTarget;
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, LogType.Runtime);
+                }
+                finally
+                {
+                    try { _ = GameBase.Game?.TryEndBatch(); } catch { }
+                    try { GameBase.Game?.GraphicsDevice?.SetRenderTarget(null); } catch { }
+                }"""
+    if old_cdbd_cache in cdbdt:
+        cdbdt = cdbdt.replace(old_cdbd_cache, new_cdbd_cache, 1)
+    cdbd_cs.write_text(cdbdt, encoding="utf-8") 
