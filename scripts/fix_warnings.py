@@ -9153,7 +9153,7 @@ if sj_cs.is_file():
 lbc_cs = root / "Quaver.Shared" / "Screens" / "Selection" / "UI" / "Leaderboard" / "LeaderboardContainer.cs"
 if lbc_cs.is_file():
     lbct = lbc_cs.read_text(encoding="utf-8-sig")
-    if "ScheduleUpdate(() =>" in lbct and "if (token.IsCancellationRequested || MapManager.Selected?.Value != map)" not in lbct:
+    if "if (token.IsCancellationRequested || MapManager.Selected?.Value != map)" not in lbct:
         old_lb_set = """            MapManager.Selected.Value.Scores.Value = scores.Scores;
             ScoresHelper.SetRatingProcessors(MapManager.Selected.Value.Scores.Value);"""
         new_lb_set = """            if (token.IsCancellationRequested || MapManager.Selected?.Value != map)
@@ -9200,7 +9200,7 @@ if lbc_cs.is_file():
         }"""
         new_lb_done = """        private void OnFetchedScores(object sender, TaskCompleteEventArgs<Map, FetchedScoreStore> e)
         {
-            if (IsDisposed || e.Result == null)
+            if (IsDisposed || e == null)
                 return;
 
             Logger.Debug($"Fetched {e.Result.Scores?.Count} {ConfigManager.LeaderboardSection?.Value} scores for map: {e.Input} | " +
