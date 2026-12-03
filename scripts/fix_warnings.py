@@ -627,12 +627,65 @@ if es.is_file():
 manifest_xml = root / "android-head" / "AndroidManifest.xml"
 if manifest_xml.is_file():
     mxt = manifest_xml.read_text(encoding="utf-8-sig")
-    if "android.permission.VIBRATE" not in mxt:
-        mxt = mxt.replace(
-            '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
-            '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n  <uses-permission android:name="android.permission.VIBRATE" />',
-        )
+    mx_changed = False
+    for perm in (
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.VIBRATE",
+    ):
+        if perm not in mxt:
+            mxt = mxt.replace(
+                "<application",
+                f'  <uses-permission android:name="{perm}" />\n  <application',
+                1,
+            )
+            mx_changed = True
+    if mx_changed:
         manifest_xml.write_text(mxt, encoding="utf-8")
+
+# 6b) Linker / ProGuard / QuaverAndroid.csproj para SteamKit2 + Fase 1 Steam
+head_dir = root / "android-head"
+if head_dir.is_dir():
+    linker_xml = head_dir / "linker.xml"
+    linker_xml.write_text(
+        """<linker>
+  <assembly fullname="SteamKit2" preserve="all" />
+  <assembly fullname="protobuf-net" preserve="all" />
+  <assembly fullname="protobuf-net.Core" preserve="all" />
+  <assembly fullname="Quaver.Shared">
+    <type fullname="Quaver.Shared.Online.SteamManager" preserve="all" />
+    <type fullname="Quaver.Shared.Online.Workshop.SteamWorkshopService" preserve="all" />
+    <type fullname="Quaver.Shared.Online.Workshop.SteamSessionData" preserve="all" />
+  </assembly>
+  <assembly fullname="QuaverAndroid" preserve="all" />
+</linker>
+""",
+        encoding="utf-8",
+    )
+    proguard_cfg = head_dir / "proguard.cfg"
+    proguard_cfg.write_text(
+        """-keep class org.communityport.quaverandroid.** { *; }
+-keep class mono.android.** { *; }
+-keep class crc64** { *; }
+-dontwarn okhttp3.**
+-dontwarn javax.annotation.**
+""",
+        encoding="utf-8",
+    )
+    qa_csproj = head_dir / "QuaverAndroid.csproj"
+    if qa_csproj.is_file():
+        qat = qa_csproj.read_text(encoding="utf-8-sig")
+        if "linker.xml" not in qat and "</Project>" in qat:
+            qat = qat.replace(
+                "</Project>",
+                """  <ItemGroup>
+    <TrimmerRootDescriptor Include="linker.xml" />
+    <ProguardConfiguration Include="proguard.cfg" Condition="'$(Configuration)' == 'Release'" />
+  </ItemGroup>
+</Project>""",
+                1,
+            )
+            qa_csproj.write_text(qat, encoding="utf-8")
 
 ma = root / "android-head" / "MainActivity.cs"
 if ma.is_file():
@@ -670,11 +723,16 @@ namespace QuaverAndroid
         private Vibrator _vibrator;
         private global::Android.Hardware.Input.InputManager _androidInputManager;
         private readonly Dictionary<int, string> _connectedGamepads = new Dictionary<int, string>();
+        private EditText _imeInput;
+        private string _imeBuffer = " ";
+        private volatile bool _suppressImeTextChanged;
+        private volatile bool _imeRequestedVisible;
 
         protected override void OnCreate(Bundle bundle)
         {
             base.OnCreate(bundle);
             Window?.AddFlags(WindowManagerFlags.KeepScreenOn | WindowManagerFlags.Fullscreen);
+            Window?.SetSoftInputMode(SoftInput.AdjustNothing);
             ApplyImmersiveBlackWindow();
 
             var dataDir = FilesDir.AbsolutePath;
@@ -710,6 +768,7 @@ namespace QuaverAndroid
             ApplyImmersiveBlackWindow();
             UpdateSafeAreaInsets();
             _handler = new Handler(Looper.MainLooper);
+            InitSoftKeyboardBridge();
             InitAndroidGamepadListener();
             AndroidDiagnostics.Trace("01.OnCreate dataDir=" + dataDir);
 
@@ -940,6 +999,15 @@ namespace QuaverAndroid
             Wobble.Logging.Logger.Initialize();
             Quaver.Shared.Config.ConfigManager.Initialize();
             Quaver.Shared.Config.StructuredConfigManager.Initialize();
+            try
+            {
+                AndroidDiagnostics.Trace("03b.SteamManager.Initialize");
+                Quaver.Shared.Online.SteamManager.Initialize(false, false);
+            }
+            catch (Exception steamEx)
+            {
+                global::Android.Util.Log.Error("QuaverSteam", "Error inicializando SteamManager: " + steamEx);
+            }
             System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
             System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
             System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
@@ -1129,10 +1197,211 @@ namespace QuaverAndroid
             catch { }
         }
 
+        private void InitSoftKeyboardBridge()
+        {
+            try
+            {
+                if (_rootFrame == null)
+                    return;
+
+                _imeInput = new EditText(this)
+                {
+                    LayoutParameters = new FrameLayout.LayoutParams(1, 1),
+                    Alpha = 0f,
+                    Visibility = ViewStates.Gone,
+                    Focusable = false,
+                    FocusableInTouchMode = false,
+                    Clickable = false,
+                    LongClickable = false
+                };
+                _imeInput.SetSingleLine(true);
+                _imeInput.SetCursorVisible(false);
+                _imeInput.InputType = global::Android.Text.InputTypes.ClassText
+                    | global::Android.Text.InputTypes.TextFlagNoSuggestions;
+                _imeInput.ImeOptions = (global::Android.Views.InputMethods.ImeAction)(
+                    (int)global::Android.Views.InputMethods.ImeAction.Done
+                    | (int)global::Android.Views.InputMethods.ImeFlags.NoExtractUi
+                    | (int)global::Android.Views.InputMethods.ImeFlags.NoFullscreen);
+
+                _imeInput.TextChanged += (s, e) =>
+                {
+                    if (_suppressImeTextChanged || !_imeRequestedVisible || _imeInput == null)
+                        return;
+
+                    try
+                    {
+                        var next = (e.Text != null ? string.Concat(e.Text) : _imeInput.Text) ?? string.Empty;
+                        var prev = _imeBuffer ?? string.Empty;
+
+                        var common = 0;
+                        var minLen = Math.Min(prev.Length, next.Length);
+                        while (common < minLen && prev[common] == next[common])
+                            common++;
+
+                        var deletes = prev.Length - common;
+                        for (var i = 0; i < deletes; i++)
+                            AndroidPlatformBridge.EnqueueVirtualTextInput('\b', Microsoft.Xna.Framework.Input.Keys.Back);
+
+                        for (var i = common; i < next.Length; i++)
+                        {
+                            var ch = next[i];
+                            if (ch == '\r' || ch == '\n')
+                            {
+                                AndroidPlatformBridge.RequestVirtualEnter();
+                                ShowSoftKeyboard(false);
+                            }
+                            else
+                            {
+                                AndroidPlatformBridge.EnqueueVirtualTextInput(ch, Microsoft.Xna.Framework.Input.Keys.None);
+                            }
+                        }
+
+                        _imeBuffer = next;
+                        if (_imeBuffer.Length == 0 || _imeBuffer.Length > 64)
+                            ResetImeSentinel();
+                    }
+                    catch (Exception ex)
+                    {
+                        AndroidDiagnostics.Trace("ImeTextChanged ERR: " + ex.Message);
+                    }
+                };
+
+                _imeInput.EditorAction += (s, e) =>
+                {
+                    var isDoneAction = e.ActionId == global::Android.Views.InputMethods.ImeAction.Done
+                        || e.ActionId == global::Android.Views.InputMethods.ImeAction.Go
+                        || e.ActionId == global::Android.Views.InputMethods.ImeAction.Search
+                        || e.ActionId == global::Android.Views.InputMethods.ImeAction.Send;
+                    var isEnterDown = e.Event != null
+                        && e.Event.KeyCode == Keycode.Enter
+                        && e.Event.Action == KeyEventActions.Down
+                        && e.Event.RepeatCount == 0;
+
+                    if (isDoneAction || isEnterDown)
+                    {
+                        e.Handled = true;
+                        AndroidPlatformBridge.RequestVirtualEnter();
+                        ShowSoftKeyboard(false);
+                    }
+                    else if (e.Event != null && e.Event.KeyCode == Keycode.Enter && e.Event.Action == KeyEventActions.Up)
+                    {
+                        e.Handled = true;
+                    }
+                };
+
+                _imeInput.KeyPress += (s, e) =>
+                {
+                    if (_imeRequestedVisible && e.KeyCode == Keycode.Back && e.Event != null)
+                    {
+                        e.Handled = true;
+                        if (e.Event.Action == KeyEventActions.Up)
+                            ShowSoftKeyboard(false);
+                    }
+                };
+
+                _rootFrame.AddView(_imeInput);
+                AndroidPlatformBridge.SoftKeyboardVisibilityHandler = ShowSoftKeyboard;
+            }
+            catch (Exception ex)
+            {
+                AndroidDiagnostics.Trace("InitSoftKeyboardBridge ERR: " + ex.Message);
+            }
+        }
+
+        private void ResetImeSentinel()
+        {
+            if (_imeInput == null)
+                return;
+
+            _suppressImeTextChanged = true;
+            try
+            {
+                _imeBuffer = " ";
+                _imeInput.Text = " ";
+                _imeInput.SetSelection(1);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _suppressImeTextChanged = false;
+            }
+        }
+
+        private void ShowSoftKeyboard(bool visible)
+        {
+            _imeRequestedVisible = visible;
+            RunOnUiThread(() =>
+            {
+                try
+                {
+                    if (_imeInput == null || IsFinishing || IsDestroyed)
+                        return;
+
+                    var imm = GetSystemService(InputMethodService) as global::Android.Views.InputMethods.InputMethodManager;
+                    if (visible)
+                    {
+                        if (!_imeRequestedVisible)
+                            return;
+
+                        ResetImeSentinel();
+                        _imeInput.Visibility = ViewStates.Visible;
+                        _imeInput.Focusable = true;
+                        _imeInput.FocusableInTouchMode = true;
+                        _imeInput.Post(() =>
+                        {
+                            try
+                            {
+                                if (!_imeRequestedVisible || _imeInput == null || IsFinishing || IsDestroyed)
+                                    return;
+
+                                _imeInput.RequestFocus();
+                                _imeInput.SetSelection(_imeBuffer.Length);
+                                imm?.ShowSoftInput(_imeInput, global::Android.Views.InputMethods.ShowFlags.Implicit);
+                            }
+                            catch { }
+                        });
+                        _handler?.PostDelayed(() =>
+                        {
+                            try
+                            {
+                                if (!_imeRequestedVisible || _imeInput == null || IsFinishing || IsDestroyed)
+                                    return;
+
+                                if (!_imeInput.HasFocus)
+                                    _imeInput.RequestFocus();
+                                imm?.ShowSoftInput(_imeInput, global::Android.Views.InputMethods.ShowFlags.Forced);
+                            }
+                            catch { }
+                        }, 90);
+                    }
+                    else
+                    {
+                        var token = _imeInput.WindowToken ?? _gameView?.WindowToken ?? Window?.DecorView?.WindowToken;
+                        if (token != null)
+                            imm?.HideSoftInputFromWindow(token, global::Android.Views.InputMethods.HideSoftInputFlags.None);
+
+                        _imeInput.ClearFocus();
+                        _imeInput.Focusable = false;
+                        _imeInput.FocusableInTouchMode = false;
+                        _imeInput.Visibility = ViewStates.Gone;
+                        _gameView?.RequestFocus();
+                        ApplyImmersiveBlackWindow();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AndroidDiagnostics.Trace("ShowSoftKeyboard ERR: " + ex.Message);
+                }
+            });
+        }
+
         protected override void OnDestroy()
         {
             try
             {
+                AndroidPlatformBridge.SoftKeyboardVisibilityHandler = null;
                 _androidInputManager?.UnregisterInputDeviceListener(this);
             }
             catch { }
@@ -1148,6 +1417,14 @@ namespace QuaverAndroid
                 var isGamepadSource = (src & 0x00000400) != 0 || (src & 0x01000000) != 0;
                 if (kc == 4 && !isGamepadSource) // Keycode.Back sistema
                 {
+                    if (_imeRequestedVisible)
+                    {
+                        AndroidPlatformBridge.IsNativeBackPressed = false;
+                        if (e.Action == KeyEventActions.Up)
+                            ShowSoftKeyboard(false);
+                        return true;
+                    }
+
                     if (e.Action == KeyEventActions.Down && e.RepeatCount == 0)
                         AndroidPlatformBridge.IsNativeBackPressed = true;
                     else if (e.Action == KeyEventActions.Up)
@@ -1213,63 +1490,782 @@ namespace QuaverAndroid
     }
 }
 """, encoding="utf-8")
-    # 7) SteamManager y llamadas Steamworks seguras en Android (evitar DllNotFoundException: steam_api)
+    # 7) SteamManager Fase 1: inicialización segura, login unificado (#if ANDROID / #else) y estado online/offline
 sm = root / "Quaver.Shared" / "Online" / "SteamManager.cs"
 if sm.is_file():
-    smt = sm.read_text(encoding="utf-8-sig")
-    sm_changed = False
+    sm.write_text(
+        r"""#nullable disable
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ * Copyright (c) Swan & The Quaver Team <support@quavergame.com>.
+*/
 
-    old_appid = "        public static uint ApplicationId => 980610;"
-    new_appid = (
-        "        public static uint ApplicationId => 980610;\n\n"
-        "        /// <summary>\n"
-        "        ///     Devuelve el SteamID local si Steam está inicializado; 0 en Android/offline.\n"
-        "        /// </summary>\n"
-        "        public static ulong GetSteamIdOrZero() => IsInitialized ? SteamUser.GetSteamID().m_SteamID : 0;\n\n"
-        "        /// <summary>\n"
-        "        ///     Devuelve el nombre de Steam si está inicializado; ConfigManager.Username en Android/offline.\n"
-        "        /// </summary>\n"
-        '        public static string GetPersonaNameOrDefault() => IsInitialized ? SteamFriends.GetPersonaName() : (ConfigManager.Username?.Value ?? "Player");'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Xna.Framework.Graphics;
+using Quaver.Shared.Assets;
+using Quaver.Shared.Config;
+using Quaver.Shared.Graphics.Notifications;
+using Quaver.Shared.Helpers;
+using Quaver.Shared.Scheduling;
+using Steamworks;
+using Wobble;
+using Wobble.Graphics.UI.Dialogs;
+using Wobble.Logging;
+#if ANDROID
+using Quaver.Shared.Online.Workshop;
+using Quaver.Shared.Screens.Workshop;
+#endif
+
+namespace Quaver.Shared.Online
+{
+    public enum SteamConnectionState
+    {
+        Offline,
+        Connecting,
+        Anonymous,
+        Authenticated,
+        Failed
+    }
+
+    public static class SteamManager
+    {
+        /// <summary>
+        ///     The application id for steam.
+        /// </summary>
+        public static uint ApplicationId => 980610;
+
+        /// <summary>
+        ///     Determines if the Steam subsystem for the current platform is initialized.
+        /// </summary>
+        public static bool IsInitialized { get; private set; }
+
+        /// <summary>
+        ///     Current Steam connection/auth state.
+        /// </summary>
+        public static SteamConnectionState ConnectionState { get; private set; } = SteamConnectionState.Offline;
+
+        /// <summary>
+        ///     True when running in local offline fallback mode.
+        /// </summary>
+        public static bool IsOfflineFallback { get; private set; }
+
+        /// <summary>
+        ///     Last non-fatal error message when Steam initialization or login fell back to offline.
+        /// </summary>
+        public static string LastErrorMessage { get; private set; } = string.Empty;
+
+        /// <summary>
+        ///     Raised whenever Steam online/authenticated status changes. Bool payload indicates IsOnline.
+        /// </summary>
+        public static event Action<bool> SteamStateChanged;
+
+        /// <summary>
+        ///     True when a Steam account is actively authenticated (SteamID != 0).
+        /// </summary>
+        public static bool IsAuthenticated
+        {
+            get
+            {
+#if ANDROID
+                try
+                {
+                    return IsInitialized && SteamWorkshopService.Instance.IsAuthenticated;
+                }
+                catch
+                {
+                    return false;
+                }
+#else
+                return IsInitialized && SteamUser.GetSteamID().m_SteamID != 0;
+#endif
+            }
+        }
+
+        /// <summary>
+        ///     True when connected to Steam (authenticated or anonymous Steam3 transport on Android).
+        /// </summary>
+        public static bool IsOnline
+        {
+            get
+            {
+#if ANDROID
+                return IsAuthenticated || ConnectionState == SteamConnectionState.Anonymous;
+#else
+                return IsInitialized;
+#endif
+            }
+        }
+
+        /// <summary>
+        ///     Devuelve el SteamID local si Steam está autenticado; 0 en modo offline o sin sesión.
+        /// </summary>
+        public static ulong GetSteamIdOrZero()
+        {
+#if ANDROID
+            try
+            {
+                return SteamWorkshopService.Instance.AuthenticatedSteamId;
+            }
+            catch
+            {
+                return 0;
+            }
+#else
+            return IsInitialized ? SteamUser.GetSteamID().m_SteamID : 0;
+#endif
+        }
+
+        /// <summary>
+        ///     Devuelve el nombre de Steam si hay sesión; ConfigManager.Username en offline.
+        /// </summary>
+        public static string GetPersonaNameOrDefault()
+        {
+#if ANDROID
+            try
+            {
+                var svc = SteamWorkshopService.Instance;
+                if (svc.IsAuthenticated && !string.IsNullOrWhiteSpace(svc.AccountName))
+                    return svc.AccountName;
+            }
+            catch
+            {
+            }
+
+            return ConfigManager.Username?.Value ?? "Player";
+#else
+            return IsInitialized ? SteamFriends.GetPersonaName() : (ConfigManager.Username?.Value ?? "Player");
+#endif
+        }
+
+        /// <summary>
+        ///     The avatars for steam users.
+        /// </summary>
+        public static ConcurrentDictionary<ulong, Texture2D> UserAvatars { get; private set; } =
+            new ConcurrentDictionary<ulong, Texture2D>();
+
+        /// <summary>
+        ///     Large Steam user avatars
+        /// </summary>
+        public static ConcurrentDictionary<ulong, Texture2D> UserAvatarsLarge { get; private set; } =
+            new ConcurrentDictionary<ulong, Texture2D>();
+
+        /// <summary>
+        ///     A user's steam avatar has loaded.
+        /// </summary>
+        public static EventHandler<SteamAvatarLoadedEventArgs> SteamUserAvatarLoaded;
+
+        /// <summary>
+        ///     The ids of the skins that are available in the workshop
+        /// </summary>
+        public static List<PublishedFileId_t> WorkshopItemIds { get; private set; } = new List<PublishedFileId_t>();
+
+        #region Callbacks
+        private static Callback<GetAuthSessionTicketResponse_t> GetAuthSessionTickResponse { get; set; }
+        private static Callback<PersonaStateChange_t> PersonaStateChanged { get; set; }
+        public static CallResult<SubmitItemUpdateResult_t> OnSubmitUpdateResponse { get; private set; }
+        public static CallResult<CreateItemResult_t> OnCreateItemResponse { get; private set; }
+        public static CallResult<RemoteStoragePublishedFileSubscribed_t> OnFileSubscribedResponse { get; private set; }
+        public static CallResult<RemoteStoragePublishedFileUnsubscribed_t> OnFileUbsubscribedResponse { get; private set; }
+        #endregion
+
+#if ANDROID
+        private static int _androidInitStarted;
+        private static CancellationTokenSource _androidConnectCts;
+
+        private static void LogAndroidInfo(string msg)
+        {
+            try { global::Android.Util.Log.Info("QuaverSteam", msg); } catch { }
+            try { Logger.Important($"[SteamAndroid] {msg}", LogType.Network); } catch { }
+        }
+
+        private static void LogAndroidWarn(string msg)
+        {
+            try { global::Android.Util.Log.Warn("QuaverSteam", msg); } catch { }
+            try { Logger.Warning($"[SteamAndroid] {msg}", LogType.Network); } catch { }
+        }
+
+        private static void LogAndroidError(string msg, Exception ex = null)
+        {
+            try { global::Android.Util.Log.Error("QuaverSteam", ex != null ? $"{msg}: {ex}" : msg); } catch { }
+            try
+            {
+                if (ex != null)
+                    Logger.Error(ex, LogType.Network);
+                else
+                    Logger.Error($"[SteamAndroid] {msg}", LogType.Network);
+            }
+            catch { }
+        }
+
+        private static bool HasNetworkConnectivity()
+        {
+            try
+            {
+                return NetworkInterface.GetIsNetworkAvailable();
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static void SyncAndroidState()
+        {
+            try
+            {
+                var svc = SteamWorkshopService.Instance;
+                ConnectionState = svc.AuthState switch
+                {
+                    WorkshopAuthState.Connecting => SteamConnectionState.Connecting,
+                    WorkshopAuthState.AwaitingCredentialsGuard => SteamConnectionState.Connecting,
+                    WorkshopAuthState.AwaitingQrApproval => SteamConnectionState.Connecting,
+                    WorkshopAuthState.Authenticated => SteamConnectionState.Authenticated,
+                    WorkshopAuthState.Anonymous => SteamConnectionState.Anonymous,
+                    WorkshopAuthState.Failed => SteamConnectionState.Failed,
+                    _ => SteamConnectionState.Offline
+                };
+                IsOfflineFallback = ConnectionState == SteamConnectionState.Offline || ConnectionState == SteamConnectionState.Failed;
+                LastErrorMessage = svc.LastAuthMessage ?? string.Empty;
+                SteamStateChanged?.Invoke(IsOnline);
+            }
+            catch (Exception ex)
+            {
+                LogAndroidError("Error sincronizando estado Steam", ex);
+            }
+        }
+
+        private static void OnWorkshopAuthStateChanged() => SyncAndroidState();
+
+        private static async Task TryRestoreSessionAsync(CancellationToken ct)
+        {
+            try
+            {
+                if (!HasNetworkConnectivity())
+                {
+                    ConnectionState = SteamConnectionState.Offline;
+                    IsOfflineFallback = true;
+                    LastErrorMessage = "Sin conexión a internet; jugando en modo offline.";
+                    LogAndroidWarn(LastErrorMessage);
+                    SteamStateChanged?.Invoke(false);
+                    return;
+                }
+
+                var svc = SteamWorkshopService.Instance;
+                if (!svc.HasSavedSession())
+                {
+                    ConnectionState = SteamConnectionState.Offline;
+                    IsOfflineFallback = true;
+                    LastErrorMessage = "Sin sesión Steam guardada; modo offline activo.";
+                    LogAndroidInfo(LastErrorMessage);
+                    SteamStateChanged?.Invoke(false);
+                    return;
+                }
+
+                LogAndroidInfo("Restaurando sesión Steam guardada en segundo plano...");
+                var ok = await svc.EnsureConnectedAsync(ct).ConfigureAwait(false);
+                SyncAndroidState();
+                if (ok && svc.IsAuthenticated)
+                    LogAndroidInfo($"Sesión Steam restaurada: {svc.AccountName} ({svc.AuthenticatedSteamId})");
+                else
+                    LogAndroidWarn("No se pudo restaurar sesión Steam; fallback offline activo.");
+            }
+            catch (OperationCanceledException)
+            {
+                LogAndroidInfo("Restauración automática de sesión Steam cancelada.");
+            }
+            catch (Exception ex)
+            {
+                ConnectionState = SteamConnectionState.Failed;
+                IsOfflineFallback = true;
+                LastErrorMessage = ex.Message;
+                LogAndroidError("Fallo al inicializar Steam en Android; usando fallback offline", ex);
+                SteamStateChanged?.Invoke(false);
+            }
+        }
+
+        public static void Initialize(bool restartIfNecessary = true, bool throwOnFailure = true)
+        {
+            try
+            {
+                UserAvatars ??= new ConcurrentDictionary<ulong, Texture2D>();
+                UserAvatarsLarge ??= new ConcurrentDictionary<ulong, Texture2D>();
+
+                var svc = SteamWorkshopService.Instance;
+                svc.AuthStateChanged -= OnWorkshopAuthStateChanged;
+                svc.AuthStateChanged += OnWorkshopAuthStateChanged;
+
+                IsInitialized = true;
+                SyncAndroidState();
+
+                if (Interlocked.Exchange(ref _androidInitStarted, 1) == 0)
+                {
+                    _androidConnectCts = new CancellationTokenSource();
+                    var token = _androidConnectCts.Token;
+                    _ = Task.Run(() => TryRestoreSessionAsync(token), token);
+                }
+            }
+            catch (Exception ex)
+            {
+                IsInitialized = false;
+                ConnectionState = SteamConnectionState.Failed;
+                IsOfflineFallback = true;
+                LastErrorMessage = ex.Message;
+                LogAndroidError("Error crítico inicializando SteamManager (Android fallback offline)", ex);
+            }
+        }
+
+        public static Task<bool> ReconnectAsync(CancellationToken ct = default)
+        {
+            try
+            {
+                if (!IsInitialized)
+                    Initialize(false, false);
+
+                if (!HasNetworkConnectivity())
+                {
+                    ConnectionState = SteamConnectionState.Offline;
+                    IsOfflineFallback = true;
+                    LastErrorMessage = "Sin conexión a internet.";
+                    SteamStateChanged?.Invoke(false);
+                    return Task.FromResult(false);
+                }
+
+                return SteamWorkshopService.Instance.EnsureConnectedAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                LogAndroidError("Error en ReconnectAsync", ex);
+                return Task.FromResult(false);
+            }
+        }
+
+        public static void ShowLoginDialog(Action onCompleted = null)
+        {
+            try
+            {
+                if (!IsInitialized)
+                    Initialize(false, false);
+
+                void Open()
+                {
+                    try
+                    {
+                        DialogManager.Show(new SteamAuthDialog(() =>
+                        {
+                            SyncAndroidState();
+                            onCompleted?.Invoke();
+                        }));
+                    }
+                    catch (Exception ex)
+                    {
+                        LogAndroidError("No se pudo mostrar SteamAuthDialog", ex);
+                    }
+                }
+
+                if (GameBase.Game != null)
+                    GameBase.Game.ScheduleRenderTargetDraw(Open);
+                else
+                    Open();
+            }
+            catch (Exception ex)
+            {
+                LogAndroidError("Error en ShowLoginDialog", ex);
+            }
+        }
+
+        public static void SignOut()
+        {
+            try
+            {
+                SteamWorkshopService.Instance.SignOut();
+                SyncAndroidState();
+                LogAndroidInfo("Sesión de Steam cerrada.");
+            }
+            catch (Exception ex)
+            {
+                LogAndroidError("Error cerrando sesión Steam", ex);
+            }
+        }
+
+        public static void RunCallbacks()
+        {
+            // En Android SteamKit2 procesa callbacks en su propio hilo de fondo.
+        }
+
+        public static void Shutdown()
+        {
+            try
+            {
+                _androidConnectCts?.Cancel();
+                _androidConnectCts?.Dispose();
+                _androidConnectCts = null;
+                SteamWorkshopService.Instance.AuthStateChanged -= OnWorkshopAuthStateChanged;
+                SteamWorkshopService.Instance.DisconnectOnly();
+                IsInitialized = false;
+                ConnectionState = SteamConnectionState.Offline;
+                IsOfflineFallback = true;
+                LogAndroidInfo("SteamManager Android cerrado limpiamente.");
+            }
+            catch (Exception ex)
+            {
+                LogAndroidError("Error en Shutdown Steam Android", ex);
+            }
+        }
+
+        public static void SendAvatarRetrievalRequest(ulong steamId)
+        {
+            if (steamId == 0)
+                return;
+            // Fase 2 implementará la descarga real de avatares Steam en Android.
+        }
+
+        public static bool SetRichPresence(string pchKey, string pchValue) => false;
+
+        public static void ClearRichPresence()
+        {
+        }
+
+        public static Texture2D GetAvatarOrUnknown(ulong steamId)
+        {
+            if (UserAvatars != null && UserAvatars.TryGetValue(steamId, out var tex) && tex != null && !tex.IsDisposed)
+                return tex;
+
+            return UserInterface.UnknownAvatar;
+        }
+
+        public static void RefreshWorkshopSkins()
+        {
+            // Fase 4 integrará el auto-refresco de Workshop con SteamManager.
+        }
+
+        public static void OnSubmittedItemUpdate(SubmitItemUpdateResult_t result, bool bIOfailure)
+        {
+            if (SteamWorkshopItem.Current != null)
+                SteamWorkshopItem.Current.HasUploaded = true;
+        }
+
+        public static void OnCreateItemResultCallResponse(CreateItemResult_t result, bool bIOfailure)
+        {
+            if (SteamWorkshopItem.Current != null)
+                SteamWorkshopItem.Current.HasUploaded = true;
+        }
+#else
+        /// <summary>
+        ///     Initializes the Steam API (Desktop).
+        /// </summary>
+        public static void Initialize(bool restartIfNecessary = true, bool throwOnFailure = true)
+        {
+            static void Fail(string log)
+            {
+                Console.Beep();
+                Logger.Error(log, LogType.Runtime);
+            }
+
+#if DEBUG
+            File.WriteAllText($"{Directory.GetCurrentDirectory()}/steam_appid.txt", ApplicationId.ToString());
+#endif
+
+            if (restartIfNecessary && SteamAPI.RestartAppIfNecessary((AppId_t)ApplicationId))
+                Environment.Exit(0);
+
+            IsInitialized = SteamAPI.Init();
+
+            UserAvatars = new ConcurrentDictionary<ulong, Texture2D>();
+            UserAvatarsLarge = new ConcurrentDictionary<ulong, Texture2D>();
+
+            if (!IsInitialized)
+            {
+                ConnectionState = SteamConnectionState.Offline;
+                IsOfflineFallback = true;
+                Fail("SteamAPI.Init() call has failed! Steam is not initialized");
+                if (throwOnFailure)
+                    throw new InvalidOperationException("SteamAPI.Init() call has failed! Steam is not initialized");
+                return;
+            }
+
+            if (!Packsize.Test())
+            {
+                Fail("The incorrect Steamworks.NET assembly was loaded for this platform!");
+                if (throwOnFailure)
+                    throw new InvalidOperationException("The incorrect Steamworks.NET assembly was loaded for this platform!");
+                return;
+            }
+
+            if (!DllCheck.Test())
+            {
+                Fail("The wrong dlls were loaded for this platform!");
+                if (throwOnFailure)
+                    throw new InvalidOperationException("The wrong dlls were loaded for this platform!");
+                return;
+            }
+
+            ConnectionState = SteamConnectionState.Authenticated;
+            IsOfflineFallback = false;
+
+            Logger.Important($"Successfully initialized and logged into Steam as : {SteamFriends.GetPersonaName()} " +
+                              $"<{SteamUser.GetSteamID()}>", LogType.Runtime);
+
+            InitializeCallbacks();
+
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                RefreshWorkshopSkins();
+
+            SteamFriends.SetRichPresence("State", "Loading");
+            SteamFriends.SetRichPresence("Details", "Launching the game");
+            SteamFriends.SetRichPresence("steam_display", "#Status");
+            SteamStateChanged?.Invoke(true);
+        }
+
+        public static void RunCallbacks()
+        {
+            if (IsInitialized)
+                SteamAPI.RunCallbacks();
+        }
+
+        public static void Shutdown()
+        {
+            if (IsInitialized)
+            {
+                SteamAPI.Shutdown();
+                IsInitialized = false;
+                ConnectionState = SteamConnectionState.Offline;
+                SteamStateChanged?.Invoke(false);
+            }
+        }
+
+        public static Task<bool> ReconnectAsync(CancellationToken ct = default) => Task.FromResult(IsInitialized);
+
+        public static void ShowLoginDialog(Action onCompleted = null) => onCompleted?.Invoke();
+
+        public static void SignOut()
+        {
+        }
+
+        private static void InitializeCallbacks()
+        {
+            PersonaStateChanged = Callback<PersonaStateChange_t>.Create(OnPersonaStateChanged);
+            OnSubmitUpdateResponse = CallResult<SubmitItemUpdateResult_t>.Create(OnSubmittedItemUpdate);
+            OnCreateItemResponse = CallResult<CreateItemResult_t>.Create(OnCreateItemResultCallResponse);
+            OnFileSubscribedResponse = CallResult<RemoteStoragePublishedFileSubscribed_t>.Create(OnFileSubscribed);
+            OnFileUbsubscribedResponse = CallResult<RemoteStoragePublishedFileUnsubscribed_t>.Create(OnfileUnsubscribed);
+        }
+
+        public static void SendAvatarRetrievalRequest(ulong steamId) => ThreadScheduler.Run(() =>
+        {
+            var info = SteamFriends.RequestUserInformation(new CSteamID(steamId), false);
+            Logger.Debug($"Requested Steam user information for user: {steamId} - {info}", LogType.Network);
+
+            if (!info)
+                LoadAvatarIfNotExists(steamId);
+        });
+
+        private static void OnPersonaStateChanged(PersonaStateChange_t callback)
+        {
+            if (callback.m_nChangeFlags == EPersonaChange.k_EPersonaChangeAvatar)
+                LoadAvatarIfNotExists(callback.m_ulSteamID);
+        }
+
+        public static void OnSubmittedItemUpdate(SubmitItemUpdateResult_t result, bool bIOfailure)
+        {
+            SteamWorkshopItem.Current.HasUploaded = true;
+
+            if (bIOfailure)
+            {
+                Logger.Error("Failed to Create workshop item:
+" +
+                             $"m_eResult: {result.m_eResult}
+" +
+                             $"m_nPublishedFileId: {result.m_nPublishedFileId}
+" +
+                             $"m_bUserNeedsToAcceptWorkshopLegalAgreement: {result.m_bUserNeedsToAcceptWorkshopLegalAgreement}", LogType.Network);
+                return;
+            }
+
+            Logger.Important($"Workshop upload result: {result.m_eResult}", LogType.Network);
+
+            if (result.m_eResult == EResult.k_EResultOK)
+            {
+                Logger.Important($"Workshop upload successful!", LogType.Network);
+                NotificationManager.Show(NotificationLevel.Success, "You have successfully uploaded your Steam workshop skin!");
+                BrowserHelper.OpenURL($"https://steamcommunity.com/sharedfiles/filedetails/?id={result.m_nPublishedFileId.m_PublishedFileId}");
+            }
+            else
+            {
+                Logger.Important($"Workshop upload failed! - {result.m_eResult}", LogType.Network);
+
+                string text;
+
+                if (result.m_eResult == EResult.k_EResultLimitExceeded)
+                    text = "Workshop upload failed. Check that your steam_preview_image.png is below 1 MB and that you have enough free space on the Steam Cloud.";
+                else
+                    text = $"The Steam workshop upload has failed due to: {result.m_eResult}";
+
+                NotificationManager.Show(NotificationLevel.Error, text);
+            }
+        }
+
+        public static void OnCreateItemResultCallResponse(CreateItemResult_t result, bool bIOfailure)
+        {
+            if (bIOfailure)
+            {
+                Logger.Error("Failed to Create workshop item:
+" +
+                             $"m_eResult: {result.m_eResult}
+" +
+                             $"m_nPublishedFileId: {result.m_nPublishedFileId}
+" +
+                             $"m_bUserNeedsToAcceptWorkshopLegalAgreement: {result.m_bUserNeedsToAcceptWorkshopLegalAgreement}", LogType.Network);
+
+                SteamWorkshopItem.Current.HasUploaded = true;
+                return;
+            }
+
+            if (result.m_bUserNeedsToAcceptWorkshopLegalAgreement)
+            {
+                BrowserHelper.OpenURL($"steam://url/CommunityFilePage/{result.m_nPublishedFileId.m_PublishedFileId}");
+                Logger.Important($"User needs to accept workshop legal agreement.", LogType.Network);
+            }
+
+            SteamWorkshopItem.Current.Handle = SteamUGC.StartItemUpdate((AppId_t)ApplicationId, result.m_nPublishedFileId);
+
+            if (File.Exists(SteamWorkshopItem.Current.WorkshopIdFilePath))
+                File.WriteAllText(SteamWorkshopItem.Current.WorkshopIdFilePath, result.m_nPublishedFileId.m_PublishedFileId.ToString());
+            else
+            {
+                SteamUGC.SetItemTitle(SteamWorkshopItem.Current.Handle, SteamWorkshopItem.Current.Title);
+                SteamUGC.SetItemVisibility(SteamWorkshopItem.Current.Handle, ERemoteStoragePublishedFileVisibility.k_ERemoteStoragePublishedFileVisibilityPrivate);
+            }
+
+            if (File.Exists(SteamWorkshopItem.Current.PreviewFilePath))
+                SteamUGC.SetItemPreview(SteamWorkshopItem.Current.Handle, SteamWorkshopItem.Current.PreviewFilePath);
+
+            SteamUGC.SetItemContent(SteamWorkshopItem.Current.Handle, SteamWorkshopItem.Current.FolderPath);
+
+            bool tagUpdate = false;
+
+            if (File.Exists($"{SteamWorkshopItem.Current.FolderPath}/skin.ini"))
+                tagUpdate = SteamUGC.SetItemTags(SteamWorkshopItem.Current.Handle, new List<string> { "Skins" });
+            else if (File.Exists($"{SteamWorkshopItem.Current.FolderPath}/settings.ini"))
+                tagUpdate = SteamUGC.SetItemTags(SteamWorkshopItem.Current.Handle, new List<string> { "Plugins" });
+
+            Logger.Important($"Workshop tags update result: {tagUpdate}", LogType.Network);
+
+            var call = SteamUGC.SubmitItemUpdate(SteamWorkshopItem.Current.Handle, "");
+            OnSubmitUpdateResponse.Set(call);
+        }
+
+        public static bool SetRichPresence(string pchKey, string pchValue)
+        {
+            var result = SteamFriends.SetRichPresence(pchKey, pchValue);
+
+            if (!result)
+                Logger.Error($"setting rich presence key ${pchKey} failed, please check the Rich Presence Tester for more details.", LogType.Runtime);
+
+            return result;
+        }
+
+        public static void ClearRichPresence() => SteamFriends.ClearRichPresence();
+
+        private static void LoadAvatarIfNotExists(ulong steamId)
+        {
+            Logger.Debug($"Requesting Steam Avatar for user: {steamId}...", LogType.Network);
+
+            var tex = LoadAvatar(steamId) ?? UserInterface.UnknownAvatar;
+            UserAvatars[steamId] = tex;
+            UserAvatarsLarge[steamId] = LoadAvatar(steamId, true) ?? UserInterface.UnknownAvatar;
+
+            SteamUserAvatarLoaded?.Invoke(typeof(SteamManager), new SteamAvatarLoadedEventArgs(steamId, tex));
+            Logger.Debug($"Loaded Steam Avatar for user: {steamId}", LogType.Network);
+        }
+
+        private static Texture2D LoadAvatar(ulong steamId, bool large = false)
+        {
+            var icon = large ? SteamFriends.GetLargeFriendAvatar(new CSteamID(steamId)) : SteamFriends.GetMediumFriendAvatar(new CSteamID(steamId));
+
+            if (icon != 0)
+            {
+                var ret = SteamUtils.GetImageSize(icon, out var width, out var height);
+
+                if (ret && width > 0 && height > 0)
+                {
+                    var rgba = new byte[width * height * 4];
+                    ret = SteamUtils.GetImageRGBA(icon, rgba, rgba.Length);
+
+                    if (ret)
+                    {
+                        var texture = new Texture2D(GameBase.Game.GraphicsDevice, (int)width, (int)height, false, SurfaceFormat.Color);
+                        texture.SetData(rgba, 0, rgba.Length);
+                        return texture;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        public static Texture2D GetAvatarOrUnknown(ulong steamId)
+        {
+            if (UserAvatars != null && UserAvatars.ContainsKey(steamId))
+                return UserAvatars[steamId];
+
+            return UserInterface.UnknownAvatar;
+        }
+
+        public static void RefreshWorkshopSkins()
+        {
+            try
+            {
+                var numSubscribed = SteamUGC.GetNumSubscribedItems();
+                PublishedFileId_t[] fileIds = { };
+                var entries = SteamUGC.GetSubscribedItems(fileIds, 1);
+
+                Logger.Important($"Found {fileIds.Length} subscribed workshop items | # of subscribed: " +
+                                 $"{numSubscribed} | Entries: {entries}", LogType.Runtime);
+
+                WorkshopItemIds = new List<PublishedFileId_t>(fileIds);
+            }
+            catch (Exception e)
+            {
+                Logger.Error(e, LogType.Runtime);
+            }
+        }
+
+        private static void OnFileSubscribed(RemoteStoragePublishedFileSubscribed_t result, bool biofailure)
+        {
+            if (result.m_nAppID.m_AppId != ApplicationId)
+                return;
+
+            if (WorkshopItemIds.Any(x => x.m_PublishedFileId == result.m_nPublishedFileId.m_PublishedFileId))
+                return;
+
+            Logger.Important($"Subscribed to fule: {result.m_nPublishedFileId}", LogType.Runtime);
+            RefreshWorkshopSkins();
+        }
+
+        private static void OnfileUnsubscribed(RemoteStoragePublishedFileUnsubscribed_t result, bool biofailure)
+        {
+            if (result.m_nAppID.m_AppId != ApplicationId)
+                return;
+
+            Logger.Important($"Unsubscribed from file: {result.m_nPublishedFileId}", LogType.Runtime);
+            RefreshWorkshopSkins();
+        }
+#endif
+    }
+}
+""",
+        encoding="utf-8",
     )
-    if old_appid in smt and "GetSteamIdOrZero()" not in smt:
-        smt = smt.replace(old_appid, new_appid)
-        sm_changed = True
-
-    old_avatar_req = (
-        "        public static void SendAvatarRetrievalRequest(ulong steamId) => ThreadScheduler.Run(() =>\n"
-        "        {\n"
-        "            var info = SteamFriends.RequestUserInformation(new CSteamID(steamId), false);\n"
-        '            Logger.Debug($"Requested Steam user information for user: {steamId} - {info}", LogType.Network);\n\n'
-        "            if (!info)\n"
-        "                LoadAvatarIfNotExists(steamId);\n"
-        "        });"
-    )
-    new_avatar_req = (
-        "        public static void SendAvatarRetrievalRequest(ulong steamId)\n"
-        "        {\n"
-        "            if (global::System.OperatingSystem.IsAndroid() || !IsInitialized || steamId == 0)\n"
-        "                return;\n\n"
-        "            ThreadScheduler.Run(() =>\n"
-        "            {\n"
-        "                var info = SteamFriends.RequestUserInformation(new CSteamID(steamId), false);\n"
-        '                Logger.Debug($"Requested Steam user information for user: {steamId} - {info}", LogType.Network);\n\n'
-        "                if (!info)\n"
-        "                    LoadAvatarIfNotExists(steamId);\n"
-        "            });\n"
-        "        }"
-    )
-    if old_avatar_req in smt:
-        smt = smt.replace(old_avatar_req, new_avatar_req)
-        sm_changed = True
-
-    old_get_avatar = "            if (UserAvatars.ContainsKey(steamId))"
-    new_get_avatar = "            if (UserAvatars != null && UserAvatars.ContainsKey(steamId))"
-    if old_get_avatar in smt and new_get_avatar not in smt:
-        smt = smt.replace(old_get_avatar, new_get_avatar)
-        sm_changed = True
-
-    if sm_changed:
-        sm.write_text(smt, encoding="utf-8")
 
 steam_id_callers = (
     "Quaver.Shared/Screens/Gameplay/Rulesets/Keys/GameplayRulesetKeys.cs",
@@ -1308,10 +2304,10 @@ if sa.is_file():
     sa_changed = False
     old_sa_ctor = "            UserStatsReceivedCallResult = CallResult<UserStatsReceived_t>.Create(OnUserStatsReceived);"
     new_sa_ctor = (
-        "            if (SteamManager.IsInitialized)\n"
+        "            if (!global::System.OperatingSystem.IsAndroid() && SteamManager.IsInitialized)\n"
         "                UserStatsReceivedCallResult = CallResult<UserStatsReceived_t>.Create(OnUserStatsReceived);"
     )
-    if old_sa_ctor in sat and "if (SteamManager.IsInitialized)\n                UserStatsReceivedCallResult" not in sat:
+    if old_sa_ctor in sat and "!global::System.OperatingSystem.IsAndroid() && SteamManager.IsInitialized" not in sat:
         sat = sat.replace(old_sa_ctor, new_sa_ctor)
         sa_changed = True
 
@@ -1323,7 +2319,7 @@ if sa.is_file():
     new_sa_unlock = (
         "        public void Unlock()\n"
         "        {\n"
-        "            if (!SteamManager.IsInitialized)\n"
+        "            if (global::System.OperatingSystem.IsAndroid() || !SteamManager.IsInitialized)\n"
         "            {\n"
         "                Complete();\n"
         "                return;\n"
@@ -1348,14 +2344,14 @@ if sw.is_file():
     new_sw_up = (
         "        public void Upload()\n"
         "        {\n"
-        "            if (!SteamManager.IsInitialized)\n"
+        "            if (global::System.OperatingSystem.IsAndroid() || !SteamManager.IsInitialized)\n"
         "            {\n"
         "                HasUploaded = true;\n"
         "                return;\n"
         "            }\n\n"
         "            Current = this;"
     )
-    if old_sw_up in swt and "if (!SteamManager.IsInitialized)\n            {\n                HasUploaded = true;" not in swt:
+    if old_sw_up in swt and "global::System.OperatingSystem.IsAndroid() || !SteamManager.IsInitialized" not in swt:
         swt = swt.replace(old_sw_up, new_sw_up)
         sw_changed = True
 
@@ -1367,7 +2363,7 @@ if sw.is_file():
     new_sw_prog = (
         "        public int GetUploadProgressPercentage()\n"
         "        {\n"
-        "            if (!SteamManager.IsInitialized)\n"
+        "            if (global::System.OperatingSystem.IsAndroid() || !SteamManager.IsInitialized)\n"
         "                return 0;\n\n"
         "            SteamUGC.GetItemUpdateProgress(Handle, out var bytesProcessed, out var bytesTotal);"
     )
@@ -2087,7 +3083,7 @@ if qg_cs.is_file():
                     qgt = qgt.replace(old_upd_end_plain, "            Window.AllowUserResizing = QuaverWindowManager.CanChangeResolutionOnScene;\n" + new_upd_end_tail, 1)
                 qgt = qgt.replace(old_drw, new_drw, 1).replace(old_drw_end, new_drw_end, 1)
                 qg_cs.write_text(qgt, encoding="utf-8")
-            # 14) Dependencia NuGet SteamKit2 3.5.0 en Quaver.Shared.csproj (para Auth Steam + Workshop API/CDN sin libsteam_api.so)
+# 14) Dependencia NuGet SteamKit2 3.5.0 en Quaver.Shared.csproj (para Auth Steam + Workshop API/CDN sin libsteam_api.so)
 qs_csproj = root / "Quaver.Shared" / "Quaver.Shared.csproj"
 if qs_csproj.is_file():
     qct = qs_csproj.read_text(encoding="utf-8-sig")
@@ -2107,6 +3103,7 @@ if bridge_cs.parent.is_dir():
     if not bridge_cs.is_file():
         bridge_cs.write_text(
             """using System;
+using System.Collections.Concurrent;
 
 namespace Wobble.Platform
 {
@@ -2172,6 +3169,34 @@ namespace Wobble.Platform
         public static Action<string, string, bool, Action<string>> PromptTextHandler { get; set; }
         public static Action<string> CopyTextHandler { get; set; }
         public static Func<string> PasteTextHandler { get; set; }
+
+        public static Action<bool> SoftKeyboardVisibilityHandler { get; set; }
+        public static event Action<char, Microsoft.Xna.Framework.Input.Keys> VirtualTextInput;
+        private static readonly ConcurrentQueue<(char Character, Microsoft.Xna.Framework.Input.Keys Key)> PendingVirtualTextInput =
+            new ConcurrentQueue<(char Character, Microsoft.Xna.Framework.Input.Keys Key)>();
+        private static int _virtualEnterRequested;
+
+        public static void SetSoftKeyboardVisible(bool visible)
+        {
+            try { SoftKeyboardVisibilityHandler?.Invoke(visible); } catch { }
+        }
+
+        public static void EnqueueVirtualTextInput(char character, Microsoft.Xna.Framework.Input.Keys key) =>
+            PendingVirtualTextInput.Enqueue((character, key));
+
+        public static void FlushVirtualTextInput()
+        {
+            while (PendingVirtualTextInput.TryDequeue(out var item))
+            {
+                try { VirtualTextInput?.Invoke(item.Character, item.Key); } catch { }
+            }
+        }
+
+        public static void RequestVirtualEnter() =>
+            System.Threading.Interlocked.Exchange(ref _virtualEnterRequested, 1);
+
+        public static bool ConsumeVirtualEnterFrame() =>
+            System.Threading.Interlocked.Exchange(ref _virtualEnterRequested, 0) != 0;
     }
 }
 """,
@@ -2179,6 +3204,10 @@ namespace Wobble.Platform
         )
     else:
         bt = bridge_cs.read_text(encoding="utf-8-sig")
+        bt_changed = False
+        if "using System.Collections.Concurrent;" not in bt:
+            bt = bt.replace("using System;", "using System;\nusing System.Collections.Concurrent;", 1)
+            bt_changed = True
         if "OpenUrlHandler" not in bt:
             bt = bt.replace(
                 "    }\n}",
@@ -2189,6 +3218,37 @@ namespace Wobble.Platform
                 "    }\n}",
                 1,
             )
+            bt_changed = True
+        if "SoftKeyboardVisibilityHandler" not in bt:
+            bt = bt.replace(
+                "    }\n}",
+                "        public static Action<bool> SoftKeyboardVisibilityHandler { get; set; }\n"
+                "        public static event Action<char, Microsoft.Xna.Framework.Input.Keys> VirtualTextInput;\n"
+                "        private static readonly ConcurrentQueue<(char Character, Microsoft.Xna.Framework.Input.Keys Key)> PendingVirtualTextInput =\n"
+                "            new ConcurrentQueue<(char Character, Microsoft.Xna.Framework.Input.Keys Key)>();\n"
+                "        private static int _virtualEnterRequested;\n\n"
+                "        public static void SetSoftKeyboardVisible(bool visible)\n"
+                "        {\n"
+                "            try { SoftKeyboardVisibilityHandler?.Invoke(visible); } catch { }\n"
+                "        }\n\n"
+                "        public static void EnqueueVirtualTextInput(char character, Microsoft.Xna.Framework.Input.Keys key) =>\n"
+                "            PendingVirtualTextInput.Enqueue((character, key));\n\n"
+                "        public static void FlushVirtualTextInput()\n"
+                "        {\n"
+                "            while (PendingVirtualTextInput.TryDequeue(out var item))\n"
+                "            {\n"
+                "                try { VirtualTextInput?.Invoke(item.Character, item.Key); } catch { }\n"
+                "            }\n"
+                "        }\n\n"
+                "        public static void RequestVirtualEnter() =>\n"
+                "            System.Threading.Interlocked.Exchange(ref _virtualEnterRequested, 1);\n\n"
+                "        public static bool ConsumeVirtualEnterFrame() =>\n"
+                "            System.Threading.Interlocked.Exchange(ref _virtualEnterRequested, 0) != 0;\n"
+                "    }\n}",
+                1,
+            )
+            bt_changed = True
+        if bt_changed:
             bridge_cs.write_text(bt, encoding="utf-8")
 
 if ma.is_file():
@@ -2340,6 +3400,16 @@ om_cs = root / "Quaver.Shared" / "Online" / "OnlineManager.cs"
 if om_cs.is_file():
     omt = om_cs.read_text(encoding="utf-8-sig")
     om_changed = False
+    old_v18_guard = (
+        "            if (global::System.OperatingSystem.IsAndroid() && !SteamManager.IsInitialized)\n"
+        "            {\n"
+        '                Logger.Warning("Steam login skipped on Android (SteamManager not initialized).", LogType.Network);\n'
+        "                return;\n"
+        "            }\n"
+    )
+    if old_v18_guard in omt:
+        omt = omt.replace(old_v18_guard, "", 1)
+        om_changed = True
     old_om_login = (
         "        public static void Login()\n"
         "        {\n"
@@ -2351,13 +3421,16 @@ if om_cs.is_file():
         "        {\n"
         "            if (Status.Value != ConnectionStatus.Disconnected)\n"
         "                return;\n\n"
-        "            if (global::System.OperatingSystem.IsAndroid() && !SteamManager.IsInitialized)\n"
+        "#if ANDROID\n"
+        "            if (!SteamManager.IsAuthenticated)\n"
         "            {\n"
-        '                Logger.Warning("Online login skipped on Android (SteamManager not initialized).", LogType.Network);\n'
+        '                global::Android.Util.Log.Warn("QuaverSteam", "OnlineManager.Login omitido en Android (sesión Steam no autenticada aún).");\n'
+        '                Logger.Warning("Online login skipped on Android (Steam not authenticated).", LogType.Network);\n'
         "                return;\n"
-        "            }"
+        "            }\n"
+        "#endif"
     )
-    if old_om_login in omt and "Online login skipped on Android" not in omt:
+    if old_om_login in omt and "Steam not authenticated" not in omt:
         omt = omt.replace(old_om_login, new_om_login, 1)
         om_changed = True
     old_om = "Client.Connect(SteamUser.GetSteamID().m_SteamID, SteamFriends.GetPersonaName(), false);"
@@ -2949,6 +4022,17 @@ namespace Quaver.Shared.Online.Workshop
             LastAuthMessage = message ?? string.Empty;
             try { AuthStateChanged?.Invoke(); } catch { }
         }
+        public void DisconnectOnly()
+        {
+            try { _pumpCts?.Cancel(); } catch { }
+            Interlocked.Increment(ref _clientEpoch);
+            try { _steamUser?.LogOff(); } catch { }
+            try { _client?.Disconnect(); } catch { }
+            _connectedTcs = null;
+            _loggedOnTcs = null;
+            SetAuthState(WorkshopAuthState.Disconnected, "Desconectado");
+        }
+
         public void SignOut()
      {
          try { _pumpCts?.Cancel(); } catch { }
@@ -6001,13 +7085,16 @@ if km_cs.is_file():
             var ks = Keyboard.GetState();
             if (OperatingSystem.IsAndroid())
             {
+                var virtualEnter = AndroidPlatformBridge.ConsumeVirtualEnterFrame();
                 var extra = AndroidPlatformBridge.GetMenuNavVirtualKeysHandler?.Invoke();
                 var hasExtra = extra != null && extra.Length > 0;
-                if (hasExtra || AndroidPlatformBridge.IsNativeBackPressed)
+                if (virtualEnter || hasExtra || AndroidPlatformBridge.IsNativeBackPressed)
                 {
                     var list = new List<Keys>(ks.GetPressedKeys());
                     if (AndroidPlatformBridge.IsNativeBackPressed && !list.Contains(Keys.Escape))
                         list.Add(Keys.Escape);
+                    if (virtualEnter && !list.Contains(Keys.Enter))
+                        list.Add(Keys.Enter);
                     if (hasExtra)
                     {
                         foreach (var k in extra)
@@ -9495,3 +10582,301 @@ if cdbd_cs.is_file():
     if old_cdbd_cache in cdbdt:
         cdbdt = cdbdt.replace(old_cdbd_cache, new_cdbd_cache, 1)
     cdbd_cs.write_text(cdbdt, encoding="utf-8") 
+
+qg_steam = root / "Quaver.Shared" / "QuaverGame.cs"
+if qg_steam.is_file():
+    qgst = qg_steam.read_text(encoding="utf-8-sig")
+    qgst_changed = False
+    old_sd = "            if (SteamManager.IsInitialized)\n                SteamAPI.Shutdown();"
+    if old_sd in qgst:
+        qgst = qgst.replace(old_sd, "            SteamManager.Shutdown();", 1)
+        qgst_changed = True
+    old_rc = "            if (SteamManager.IsInitialized)\n                SteamAPI.RunCallbacks();"
+    if old_rc in qgst:
+        qgst = qgst.replace(old_rc, "            SteamManager.RunCallbacks();", 1)
+        qgst_changed = True
+    if qgst_changed:
+        qg_steam.write_text(qgst, encoding="utf-8")
+
+
+# 31) Teclado virtual predeterminado de Android en TextInputManager, Textbox, Textarea y YesNoDialog
+tim_cs = root / "Wobble" / "Wobble" / "Platform" / "TextInputManager.cs"
+if tim_cs.is_file():
+    timt = tim_cs.read_text(encoding="utf-8-sig")
+    if "AndroidPlatformBridge.SetSoftKeyboardVisible" not in timt:
+        old_start_stop = """        public static void StartTextInput()
+        {
+            Sdl.Value?.StartTextInput();
+        }
+
+        public static void StopTextInput()
+        {
+            Sdl.Value?.StopTextInput();
+        }"""
+        new_start_stop = """        public static void StartTextInput()
+        {
+            if (OperatingSystem.IsAndroid())
+            {
+                AndroidPlatformBridge.SetSoftKeyboardVisible(true);
+                return;
+            }
+
+            Sdl.Value?.StartTextInput();
+        }
+
+        public static void StopTextInput()
+        {
+            if (OperatingSystem.IsAndroid())
+            {
+                AndroidPlatformBridge.SetSoftKeyboardVisible(false);
+                return;
+            }
+
+            Sdl.Value?.StopTextInput();
+        }
+
+        public static void EnsureStarted()
+        {
+            if (!OperatingSystem.IsAndroid())
+                return;
+
+            lock (ActiveOwnersLock)
+            {
+                if (ActiveOwners.Count != 0)
+                    StartTextInput();
+            }
+        }"""
+        assert old_start_stop in timt, "TextInputManager StartTextInput/StopTextInput not found"
+        timt = timt.replace(old_start_stop, new_start_stop, 1)
+        tim_cs.write_text(timt, encoding="utf-8")
+
+tb_cs = root / "Wobble" / "Wobble" / "Graphics" / "UI" / "Form" / "Textbox.cs"
+if tb_cs.is_file():
+    tbt = tb_cs.read_text(encoding="utf-8-sig")
+    if "SoftKeyboardActive" not in tbt:
+        old_tb_focus = """        public bool Focused
+        {
+            get => AlwaysFocused || _focused;
+            set => _focused = value;
+        }"""
+        new_tb_focus = """        public bool Focused
+        {
+            get => AlwaysFocused || _focused;
+            set
+            {
+                _focused = value;
+                if (!value)
+                    SoftKeyboardActive = false;
+            }
+        }"""
+        assert old_tb_focus in tbt, "Textbox Focused prop not found"
+        tbt = tbt.replace(old_tb_focus, new_tb_focus, 1)
+
+        old_tb_was = "        private bool WasFocusedForTextInput { get; set; }"
+        new_tb_was = """        private bool WasFocusedForTextInput { get; set; }
+
+        private bool SoftKeyboardActive { get; set; }
+
+        private bool HasAutoShownSoftKeyboard { get; set; }"""
+        assert old_tb_was in tbt, "Textbox WasFocusedForTextInput not found"
+        tbt = tbt.replace(old_tb_was, new_tb_was, 1)
+
+        old_tb_btn = """            Button = new TextboxInteractionButton(HandleMousePressed, HandleMouseHeld, HandleMouseReleased,
+                (o, e) => Focused = true)"""
+        new_tb_btn = """            Button = new TextboxInteractionButton(HandleMousePressed, HandleMouseHeld, HandleMouseReleased,
+                (o, e) =>
+                {
+                    Focused = true;
+                    SoftKeyboardActive = true;
+                    if (OperatingSystem.IsAndroid())
+                        TextInputManager.EnsureStarted();
+                })"""
+        assert old_tb_btn in tbt, "Textbox Button ctor not found"
+        tbt = tbt.replace(old_tb_btn, new_tb_btn, 1)
+
+        old_tb_out = """            Button.ClickedOutside += (o, e) =>
+            {
+                if (!IsMouseSelecting)
+                    Focused = false;
+            };"""
+        new_tb_out = """            Button.ClickedOutside += (o, e) =>
+            {
+                if (!IsMouseSelecting)
+                {
+                    Focused = false;
+                    SoftKeyboardActive = false;
+                }
+            };"""
+        assert old_tb_out in tbt, "Textbox ClickedOutside not found"
+        tbt = tbt.replace(old_tb_out, new_tb_out, 1)
+
+        sub_replaced = False
+        for sub_anchor in (
+            "            global::Wobble.Platform.TextInputCompat.TextInput += OnTextInputEntered;",
+            "            GameBase.Game.Window.TextInput += OnTextInputEntered;",
+        ):
+            if sub_anchor in tbt:
+                tbt = tbt.replace(
+                    sub_anchor,
+                    sub_anchor + "\n            AndroidPlatformBridge.VirtualTextInput += ProcessTextInput;",
+                    1,
+                )
+                sub_replaced = True
+                break
+        assert sub_replaced, "Textbox TextInput += not found"
+
+        old_tb_upd = """            HandleCtrlInput();
+            HandleEnter();"""
+        new_tb_upd = """            HandleCtrlInput();
+            if (OperatingSystem.IsAndroid() && Focused && Visible && Wobble.Graphics.UI.Dialogs.DialogManager.IsInputAllowed(this))
+                AndroidPlatformBridge.FlushVirtualTextInput();
+            HandleEnter();"""
+        assert old_tb_upd in tbt, "Textbox Update HandleCtrlInput/HandleEnter not found"
+        tbt = tbt.replace(old_tb_upd, new_tb_upd, 1)
+
+        des_replaced = False
+        for unsub_anchor in (
+            "            global::Wobble.Platform.TextInputCompat.TextInput -= OnTextInputEntered;",
+            "            GameBase.Game.Window.TextInput -= OnTextInputEntered;",
+        ):
+            old_tb_des = f"""        public override void Destroy()
+        {{
+{unsub_anchor}
+            SetTextInputFocused(false);
+            base.Destroy();
+        }}"""
+            new_tb_des = f"""        public override void Destroy()
+        {{
+{unsub_anchor}
+            AndroidPlatformBridge.VirtualTextInput -= ProcessTextInput;
+            SoftKeyboardActive = false;
+            SetTextInputFocused(false);
+            base.Destroy();
+        }}"""
+            if old_tb_des in tbt:
+                tbt = tbt.replace(old_tb_des, new_tb_des, 1)
+                des_replaced = True
+                break
+        assert des_replaced, "Textbox Destroy not found"
+
+        extra_tb_helper = """
+        private bool IsInsideDialogScreen()
+        {
+            for (var current = Parent; current != null; current = current.Parent)
+            {
+                if (current is Wobble.Graphics.UI.Dialogs.DialogScreen)
+                    return true;
+            }
+
+            return false;
+        }"""
+        tbt = tbt.replace("        public override void Destroy()\n        {", extra_tb_helper + "\n\n        public override void Destroy()\n        {", 1)
+
+        old_tb_state = """        private void UpdateTextInputState()
+        {
+            if (!Focused)
+            {
+                SetTextInputFocused(false);
+                return;
+            }"""
+        new_tb_state = """        private void UpdateTextInputState()
+        {
+            if (OperatingSystem.IsAndroid())
+            {
+                var canInteract = Focused && Visible && Wobble.Graphics.UI.Dialogs.DialogManager.IsInputAllowed(this);
+                if (!canInteract)
+                {
+                    SoftKeyboardActive = false;
+                    SetTextInputFocused(false);
+                    return;
+                }
+
+                if (!HasAutoShownSoftKeyboard && IsInsideDialogScreen())
+                {
+                    HasAutoShownSoftKeyboard = true;
+                    SoftKeyboardActive = true;
+                }
+
+                if (!SoftKeyboardActive)
+                {
+                    SetTextInputFocused(false);
+                    return;
+                }
+            }
+            else if (!Focused)
+            {
+                SetTextInputFocused(false);
+                return;
+            }"""
+        assert old_tb_state in tbt, "Textbox UpdateTextInputState not found"
+        tbt = tbt.replace(old_tb_state, new_tb_state, 1)
+
+        old_tb_press = """        private void HandleMousePressed(GameTime gameTime)
+        {
+            Focused = true;
+            ReadjustCursor();"""
+        new_tb_press = """        private void HandleMousePressed(GameTime gameTime)
+        {
+            Focused = true;
+            SoftKeyboardActive = true;
+            if (OperatingSystem.IsAndroid())
+                TextInputManager.EnsureStarted();
+            ReadjustCursor();"""
+        assert old_tb_press in tbt, "Textbox HandleMousePressed not found"
+        tbt = tbt.replace(old_tb_press, new_tb_press, 1)
+
+        tb_sig = "        protected virtual void OnTextInputEntered(object sender, TextInputEventArgs e)\n        {\n            if (!Focused)\n                return;"
+        tb_end = "            ReadjustTextbox();\n        }\n\n        /// <summary>\n        ///    If it's a single lined textbox"
+        assert tb_sig in tbt and tb_end in tbt, "Textbox OnTextInputEntered markers not found"
+        s_i = tbt.index(tb_sig)
+        e_i = tbt.index(tb_end, s_i)
+        body = tbt[s_i:e_i]
+        body = body.replace(
+            tb_sig,
+            "        protected virtual void OnTextInputEntered(object sender, TextInputEventArgs e) =>\n"
+            "            ProcessTextInput(e.Character, e.Key);\n\n"
+            "        protected virtual void ProcessTextInput(char character, Keys key)\n"
+            "        {\n"
+            "            if (!Focused || !Visible || !Wobble.Graphics.UI.Dialogs.DialogManager.IsInputAllowed(this))\n"
+            "                return;",
+            1,
+        )
+        body = body.replace("e.Character", "character").replace("e.Key", "key")
+        tbt = tbt[:s_i] + body + tbt[e_i:]
+        tb_cs.write_text(tbt, encoding="utf-8")
+
+ta_cs = root / "Wobble" / "Wobble" / "Graphics" / "UI" / "Form" / "Textarea.cs"
+if ta_cs.is_file():
+    tat = ta_cs.read_text(encoding="utf-8-sig")
+    if "ProcessTextInput(" not in tat:
+        old_ta = """        protected override void OnTextInputEntered(object sender, TextInputEventArgs e)
+        {
+            var oldText = RawText;
+            var oldPosition = CursorPosition;
+            _caretLineAffinity = null;
+            base.OnTextInputEntered(sender, e);"""
+        new_ta = """        protected override void ProcessTextInput(char character, Keys key)
+        {
+            var oldText = RawText;
+            var oldPosition = CursorPosition;
+            _caretLineAffinity = null;
+            base.ProcessTextInput(character, key);"""
+        assert old_ta in tat, "Textarea OnTextInputEntered not found"
+        tat = tat.replace(old_ta, new_ta, 1)
+        ta_cs.write_text(tat, encoding="utf-8")
+
+ynd_cs = root / "Quaver.Shared" / "Graphics" / "YesNoDialog.cs"
+if ynd_cs.is_file():
+    yndt = ynd_cs.read_text(encoding="utf-8-sig")
+    old_hi = """        public override void HandleInput(GameTime gameTime)
+        {
+            if (DialogManager.Dialogs.First() == this)"""
+    new_hi = """        public override void HandleInput(GameTime gameTime)
+        {
+            if (!YesButton.IsClickable)
+                return;
+
+            if (DialogManager.Dialogs.First() == this)"""
+    if old_hi in yndt and "if (!YesButton.IsClickable)" not in yndt:
+        yndt = yndt.replace(old_hi, new_hi, 1)
+        ynd_cs.write_text(yndt, encoding="utf-8") 
