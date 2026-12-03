@@ -10831,6 +10831,7 @@ if tb_cs.is_file():
         s_i = tbt.index(tb_sig)
         e_i = tbt.index(tb_end, s_i)
         body = tbt[s_i:e_i]
+        body = body.replace("e.Character", "character").replace("e.Key", "key")
         body = body.replace(
             tb_sig,
             "        protected virtual void OnTextInputEntered(object sender, TextInputEventArgs e) =>\n"
@@ -10841,7 +10842,6 @@ if tb_cs.is_file():
             "                return;",
             1,
         )
-        body = body.replace("e.Character", "character").replace("e.Key", "key")
         tbt = tbt[:s_i] + body + tbt[e_i:]
         tb_cs.write_text(tbt, encoding="utf-8")
 
