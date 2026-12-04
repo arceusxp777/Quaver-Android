@@ -738,7 +738,7 @@ namespace QuaverAndroid
         private global::Android.Hardware.Input.InputManager _androidInputManager;
         private readonly Dictionary<int, string> _connectedGamepads = new Dictionary<int, string>();
         private EditText _imeInput;
-        private string _imeBuffer = " ";
+        private string _imeBuffer = string.Empty;
         private volatile bool _suppressImeTextChanged;
         private volatile bool _imeRequestedVisible;
         private const int PickImportFileRequestCode = 4041;
@@ -1273,6 +1273,121 @@ namespace QuaverAndroid
             catch { }
         }
 
+        private sealed class SoftImeInputConnection : global::Android.Views.InputMethods.InputConnectionWrapper
+        {
+            private readonly SoftImeEditText _owner;
+
+            public SoftImeInputConnection(SoftImeEditText owner, global::Android.Views.InputMethods.IInputConnection target)
+                : base(target, true)
+            {
+                _owner = owner;
+            }
+
+            public override bool DeleteSurroundingText(int beforeLength, int afterLength)
+            {
+                var prevSel = Math.Max(0, _owner.SelectionStart);
+                var handled = base.DeleteSurroundingText(beforeLength, afterLength);
+                var newSel = Math.Max(0, _owner.SelectionStart);
+                var deletedBefore = Math.Max(0, prevSel - newSel);
+                if (beforeLength > deletedBefore)
+                {
+                    var missing = beforeLength - deletedBefore;
+                    for (var i = 0; i < missing; i++)
+                        _owner.EmitBackspace();
+                    return true;
+                }
+                return handled;
+            }
+
+            public override bool DeleteSurroundingTextInCodePoints(int beforeLength, int afterLength)
+            {
+                var prevSel = Math.Max(0, _owner.SelectionStart);
+                var handled = base.DeleteSurroundingTextInCodePoints(beforeLength, afterLength);
+                var newSel = Math.Max(0, _owner.SelectionStart);
+                var deletedBefore = Math.Max(0, prevSel - newSel);
+                if (beforeLength > deletedBefore)
+                {
+                    var missing = beforeLength - deletedBefore;
+                    for (var i = 0; i < missing; i++)
+                        _owner.EmitBackspace();
+                    return true;
+                }
+                return handled;
+            }
+
+            public override bool SendKeyEvent(KeyEvent e)
+            {
+                if (e != null && e.KeyCode == Keycode.Del)
+                {
+                    if (e.Action == KeyEventActions.Down)
+                    {
+                        var editable = _owner.EditableText;
+                        var selStart = _owner.SelectionStart;
+                        if (editable != null && selStart > 0)
+                        {
+                            var s = editable.ToString();
+                            var prev = Math.Min(selStart, s.Length) - 1;
+                            if (prev > 0 && char.IsLowSurrogate(s[prev]) && char.IsHighSurrogate(s[prev - 1]))
+                                prev--;
+                            if (prev >= 0 && selStart <= s.Length)
+                            {
+                                editable.Delete(prev, selStart);
+                                return true;
+                            }
+                        }
+                        _owner.EmitBackspace();
+                    }
+                    return true;
+                }
+                return base.SendKeyEvent(e);
+            }
+        }
+
+        private sealed class SoftImeEditText : EditText
+        {
+            private readonly Action _onBackspace;
+
+            public SoftImeEditText(Context context, Action onBackspace) : base(context)
+            {
+                _onBackspace = onBackspace;
+            }
+
+            public void EmitBackspace() => _onBackspace?.Invoke();
+
+            public override global::Android.Views.InputMethods.IInputConnection OnCreateInputConnection(global::Android.Views.InputMethods.EditorInfo outAttrs)
+            {
+                var target = base.OnCreateInputConnection(outAttrs);
+                return target != null ? new SoftImeInputConnection(this, target) : null;
+            }
+
+            public override bool OnKeyDown(Keycode keyCode, KeyEvent e)
+            {
+                if (keyCode == Keycode.Del)
+                {
+                    if (e == null || e.Action == KeyEventActions.Down)
+                    {
+                        var editable = EditableText;
+                        var selStart = SelectionStart;
+                        if (editable != null && selStart > 0)
+                        {
+                            var s = editable.ToString();
+                            var prev = Math.Min(selStart, s.Length) - 1;
+                            if (prev > 0 && char.IsLowSurrogate(s[prev]) && char.IsHighSurrogate(s[prev - 1]))
+                                prev--;
+                            if (prev >= 0 && selStart <= s.Length)
+                            {
+                                editable.Delete(prev, selStart);
+                                return true;
+                            }
+                        }
+                        EmitBackspace();
+                    }
+                    return true;
+                }
+                return base.OnKeyDown(keyCode, e);
+            }
+        }
+
         private void InitSoftKeyboardBridge()
         {
             try
@@ -1280,7 +1395,11 @@ namespace QuaverAndroid
                 if (_rootFrame == null)
                     return;
 
-                _imeInput = new EditText(this)
+                _imeInput = new SoftImeEditText(this, () =>
+                {
+                    if (_imeRequestedVisible)
+                        AndroidPlatformBridge.EnqueueVirtualTextInput('\b', Microsoft.Xna.Framework.Input.Keys.Back);
+                })
                 {
                     LayoutParameters = new FrameLayout.LayoutParams(1, 1),
                     Alpha = 0f,
@@ -1333,8 +1452,8 @@ namespace QuaverAndroid
                         }
 
                         _imeBuffer = next;
-                        if (_imeBuffer.Length == 0 || _imeBuffer.Length > 64)
-                            ResetImeSentinel();
+                        if (_imeBuffer.Length > 64)
+                            _imeInput.Post(ResetImeSentinel);
                     }
                     catch (Exception ex)
                     {
@@ -1372,7 +1491,9 @@ namespace QuaverAndroid
                         e.Handled = true;
                         if (e.Event.Action == KeyEventActions.Up)
                             ShowSoftKeyboard(false);
+                        return;
                     }
+                    e.Handled = false;
                 };
 
                 _rootFrame.AddView(_imeInput);
@@ -1392,9 +1513,9 @@ namespace QuaverAndroid
             _suppressImeTextChanged = true;
             try
             {
-                _imeBuffer = " ";
-                _imeInput.Text = " ";
-                _imeInput.SetSelection(1);
+                _imeBuffer = string.Empty;
+                _imeInput.Text = string.Empty;
+                _imeInput.SetSelection(0);
             }
             catch
             {
@@ -1491,6 +1612,15 @@ namespace QuaverAndroid
                 var kc = (int)e.KeyCode;
                 var src = (int)e.Source;
                 var isGamepadSource = (src & 0x00000400) != 0 || (src & 0x01000000) != 0;
+                if (kc == 67 && _imeRequestedVisible && !isGamepadSource) // Keycode.Del
+                {
+                    if (_imeInput == null || !_imeInput.HasFocus)
+                    {
+                        if (e.Action == KeyEventActions.Down)
+                            AndroidPlatformBridge.EnqueueVirtualTextInput('\b', Microsoft.Xna.Framework.Input.Keys.Back);
+                        return true;
+                    }
+                }
                 if (kc == 4 && !isGamepadSource) // Keycode.Back sistema
                 {
                     if (_imeRequestedVisible)
