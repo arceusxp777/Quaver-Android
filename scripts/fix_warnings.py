@@ -640,6 +640,20 @@ if manifest_xml.is_file():
                 1,
             )
             mx_changed = True
+    if "com.valvesoftware.android.steam.community" not in mxt:
+        mxt = mxt.replace(
+            "<application",
+            '  <queries>\n    <package android:name="com.valvesoftware.android.steam.community" />\n  </queries>\n  <application',
+            1,
+        )
+        mx_changed = True
+    if "android:usesCleartextTraffic" not in mxt:
+        mxt = mxt.replace(
+            "<application ",
+            '<application android:usesCleartextTraffic="true" ',
+            1,
+        )
+        mx_changed = True
     if mx_changed:
         manifest_xml.write_text(mxt, encoding="utf-8")
 
@@ -727,6 +741,8 @@ namespace QuaverAndroid
         private string _imeBuffer = " ";
         private volatile bool _suppressImeTextChanged;
         private volatile bool _imeRequestedVisible;
+        private const int PickImportFileRequestCode = 4041;
+        private Action<string> _pendingImportFileCallback;
 
         protected override void OnCreate(Bundle bundle)
         {
@@ -808,6 +824,66 @@ namespace QuaverAndroid
                 ShowStartupErrorDialog();
             }
         }
+
+#pragma warning disable CS0618
+        protected override void OnActivityResult(int requestCode, Result resultCode, Intent data)
+        {
+            if (requestCode == PickImportFileRequestCode)
+            {
+                var cb = _pendingImportFileCallback;
+                _pendingImportFileCallback = null;
+                if (resultCode == Result.Ok && data?.Data != null)
+                {
+                    var uri = data.Data;
+                    Task.Run(() =>
+                    {
+                        string copiedPath = null;
+                        try
+                        {
+                            string displayName = null;
+                            try
+                            {
+                                using var cursor = ContentResolver?.Query(uri, new[] { global::Android.Provider.OpenableColumns.DisplayName }, null, null, null);
+                                if (cursor != null && cursor.MoveToFirst())
+                                    displayName = cursor.GetString(0);
+                            }
+                            catch { }
+
+                            if (string.IsNullOrWhiteSpace(displayName))
+                                displayName = Path.GetFileName(uri.LastPathSegment ?? "import_item.qp");
+
+                            foreach (var ch in Path.GetInvalidFileNameChars())
+                                displayName = displayName.Replace(ch, '_');
+                            if (string.IsNullOrWhiteSpace(displayName))
+                                displayName = "import_item.qp";
+
+                            var importDir = Path.Combine(FilesDir.AbsolutePath, "Imports");
+                            Directory.CreateDirectory(importDir);
+                            var destPath = Path.Combine(importDir, displayName);
+                            using var srcStream = ContentResolver?.OpenInputStream(uri);
+                            if (srcStream != null)
+                            {
+                                using var dstStream = File.Create(destPath);
+                                srcStream.CopyTo(dstStream);
+                                copiedPath = destPath;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            AndroidDiagnostics.Trace("OnActivityResult import ERR: " + ex.Message);
+                        }
+                        cb?.Invoke(copiedPath);
+                    });
+                }
+                else
+                {
+                    cb?.Invoke(null);
+                }
+                return;
+            }
+            base.OnActivityResult(requestCode, resultCode, data);
+        }
+#pragma warning restore CS0618
 
         protected override void OnResume()
         {
@@ -1872,7 +1948,7 @@ namespace Quaver.Shared.Online
                     }
                 }
 
-                if (GameBase.Game != null)
+                if (GameBase.Game != null && Thread.CurrentThread.ManagedThreadId != GameBase.Game.MainThreadId)
                     GameBase.Game.ScheduleRenderTargetDraw(Open);
                 else
                     Open();
@@ -2081,12 +2157,9 @@ namespace Quaver.Shared.Online
 
             if (bIOfailure)
             {
-                Logger.Error("Failed to Create workshop item:
-" +
-                             $"m_eResult: {result.m_eResult}
-" +
-                             $"m_nPublishedFileId: {result.m_nPublishedFileId}
-" +
+                Logger.Error("Failed to Create workshop item:\n" +
+                             $"m_eResult: {result.m_eResult}\n" +
+                             $"m_nPublishedFileId: {result.m_nPublishedFileId}\n" +
                              $"m_bUserNeedsToAcceptWorkshopLegalAgreement: {result.m_bUserNeedsToAcceptWorkshopLegalAgreement}", LogType.Network);
                 return;
             }
@@ -2118,12 +2191,9 @@ namespace Quaver.Shared.Online
         {
             if (bIOfailure)
             {
-                Logger.Error("Failed to Create workshop item:
-" +
-                             $"m_eResult: {result.m_eResult}
-" +
-                             $"m_nPublishedFileId: {result.m_nPublishedFileId}
-" +
+                Logger.Error("Failed to Create workshop item:\n" +
+                             $"m_eResult: {result.m_eResult}\n" +
+                             $"m_nPublishedFileId: {result.m_nPublishedFileId}\n" +
                              $"m_bUserNeedsToAcceptWorkshopLegalAgreement: {result.m_bUserNeedsToAcceptWorkshopLegalAgreement}", LogType.Network);
 
                 SteamWorkshopItem.Current.HasUploaded = true;
@@ -3169,6 +3239,8 @@ namespace Wobble.Platform
         public static Action<string, string, bool, Action<string>> PromptTextHandler { get; set; }
         public static Action<string> CopyTextHandler { get; set; }
         public static Func<string> PasteTextHandler { get; set; }
+        public static Action<string, string, string, string, string, Action<int>> ChoiceDialogHandler { get; set; }
+        public static Action<Action<string>> PickAndCopyImportFileHandler { get; set; }
 
         public static Action<bool> SoftKeyboardVisibilityHandler { get; set; }
         public static event Action<char, Microsoft.Xna.Framework.Input.Keys> VirtualTextInput;
@@ -3215,6 +3287,15 @@ namespace Wobble.Platform
                 "        public static Action<string, string, bool, Action<string>> PromptTextHandler { get; set; }\n"
                 "        public static Action<string> CopyTextHandler { get; set; }\n"
                 "        public static Func<string> PasteTextHandler { get; set; }\n"
+                "    }\n}",
+                1,
+            )
+            bt_changed = True
+        if "ChoiceDialogHandler" not in bt:
+            bt = bt.replace(
+                "    }\n}",
+                "        public static Action<string, string, string, string, string, Action<int>> ChoiceDialogHandler { get; set; }\n"
+                "        public static Action<Action<string>> PickAndCopyImportFileHandler { get; set; }\n"
                 "    }\n}",
                 1,
             )
@@ -3268,6 +3349,22 @@ if ma.is_file():
                 {
                     try
                     {
+                        if (string.Equals(url, "steam://openapp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var launch = PackageManager?.GetLaunchIntentForPackage("com.valvesoftware.android.steam.community");
+                            if (launch != null)
+                            {
+                                launch.AddFlags(ActivityFlags.NewTask);
+                                StartActivity(launch);
+                                return;
+                            }
+                            Toast.MakeText(this, "App oficial de Steam no encontrada; abriendo descarga.", ToastLength.Short).Show();
+                            var fallbackIntent = new Intent(Intent.ActionView, global::Android.Net.Uri.Parse("https://store.steampowered.com/mobile"));
+                            fallbackIntent.AddFlags(ActivityFlags.NewTask);
+                            StartActivity(fallbackIntent);
+                            return;
+                        }
+
                         var uri = global::Android.Net.Uri.Parse(url);
                         var intent = new Intent(Intent.ActionView, uri);
                         intent.AddFlags(ActivityFlags.NewTask);
@@ -3276,6 +3373,63 @@ if ma.is_file():
                     catch (Exception ex)
                     {
                         AndroidDiagnostics.Trace("OpenUrlHandler ERR: " + ex.Message);
+                        try
+                        {
+                            Toast.MakeText(this, "No se pudo abrir el enlace en Android.", ToastLength.Short).Show();
+                        }
+                        catch { }
+                    }
+                });
+            };
+
+            AndroidPlatformBridge.ChoiceDialogHandler = (title, message, positiveText, neutralText, negativeText, onChoice) =>
+            {
+                RunOnUiThread(() =>
+                {
+                    try
+                    {
+                        var builder = new AlertDialog.Builder(this)
+                            .SetTitle(string.IsNullOrEmpty(title) ? "Steam" : title)
+                            .SetMessage(message ?? string.Empty)
+                            .SetCancelable(false);
+
+                        if (!string.IsNullOrEmpty(positiveText))
+                            builder.SetPositiveButton(positiveText, (s, e) => onChoice?.Invoke(0));
+                        if (!string.IsNullOrEmpty(neutralText))
+                            builder.SetNeutralButton(neutralText, (s, e) => onChoice?.Invoke(1));
+                        if (!string.IsNullOrEmpty(negativeText))
+                            builder.SetNegativeButton(negativeText, (s, e) => onChoice?.Invoke(2));
+
+                        var dlg = builder.Create();
+                        dlg.Show();
+                    }
+                    catch (Exception ex)
+                    {
+                        AndroidDiagnostics.Trace("ChoiceDialogHandler ERR: " + ex.Message);
+                        onChoice?.Invoke(-1);
+                    }
+                });
+            };
+
+            AndroidPlatformBridge.PickAndCopyImportFileHandler = onPickedPath =>
+            {
+                RunOnUiThread(() =>
+                {
+                    try
+                    {
+                        _pendingImportFileCallback = onPickedPath;
+                        var intent = new Intent(Intent.ActionOpenDocument);
+                        intent.AddCategory(Intent.CategoryOpenable);
+                        intent.SetType("*/*");
+#pragma warning disable CS0618
+                        StartActivityForResult(Intent.CreateChooser(intent, "Selecciona mapa (.qp / .osz / .zip) o skin (.qs)"), PickImportFileRequestCode);
+#pragma warning restore CS0618
+                    }
+                    catch (Exception ex)
+                    {
+                        AndroidDiagnostics.Trace("PickImportFile ERR: " + ex.Message);
+                        _pendingImportFileCallback = null;
+                        onPickedPath?.Invoke(null);
                     }
                 });
             };
@@ -3365,17 +3519,24 @@ if ma.is_file():
             mat = mat.replace(old_init_call, new_init_call, 1).replace(old_end_cls, new_method, 1)
             ma.write_text(mat, encoding="utf-8")
 
-# 16) BrowserHelper.OpenURL & OnlineManager.Login seguros en Android
+# 16) BrowserHelper.OpenURL, OnlineManager.LoginFromUi + MainMenu V1/V2 Steam UI + MapsetDownloadManager
 bh_cs = root / "Quaver.Shared" / "Helpers" / "BrowserHelper.cs"
 if bh_cs.is_file():
     bht = bh_cs.read_text(encoding="utf-8-sig")
     if "AndroidPlatformBridge.OpenUrlHandler" not in bht:
-        bht = bht.replace(
-            "using Steamworks;",
-            "using Quaver.Shared.Online;\nusing Steamworks;\nusing Wobble.Platform;",
-            1,
+        if "using Wobble.Platform;" not in bht:
+            bht = bht.replace(
+                "using Steamworks;",
+                "using Quaver.Shared.Online;\nusing Steamworks;\nusing Wobble.Platform;",
+                1,
+            )
+        old_open_v18 = (
+            "        public static void OpenURL(string url, bool forceNormalBrowser = false)\n"
+            "        {\n"
+            "            if (global::System.OperatingSystem.IsAndroid()) return;\n"
+            "            if (!forceNormalBrowser && SteamUtils.IsOverlayEnabled())"
         )
-        old_open = (
+        old_open_plain = (
             "        public static void OpenURL(string url, bool forceNormalBrowser = false)\n"
             "        {\n"
             "            if (!forceNormalBrowser && SteamUtils.IsOverlayEnabled())"
@@ -3392,14 +3553,25 @@ if bh_cs.is_file():
             "            }\n\n"
             "            if (!forceNormalBrowser && SteamManager.IsInitialized && SteamUtils.IsOverlayEnabled())"
         )
-        if old_open in bht:
-            bht = bht.replace(old_open, new_open, 1)
-            bh_cs.write_text(bht, encoding="utf-8")
+        if old_open_v18 in bht:
+            bht = bht.replace(old_open_v18, new_open, 1)
+        elif old_open_plain in bht:
+            bht = bht.replace(old_open_plain, new_open, 1)
+        elif "if (global::System.OperatingSystem.IsAndroid()) return;" in bht:
+            bht = bht.replace(
+                "if (global::System.OperatingSystem.IsAndroid()) return;",
+                "if (global::System.OperatingSystem.IsAndroid()) { try { AndroidPlatformBridge.OpenUrlHandler?.Invoke(url); } catch { } return; }",
+                1,
+            )
+        bh_cs.write_text(bht, encoding="utf-8")
 
 om_cs = root / "Quaver.Shared" / "Online" / "OnlineManager.cs"
 if om_cs.is_file():
     omt = om_cs.read_text(encoding="utf-8-sig")
     om_changed = False
+    if "using Wobble.Platform;" not in omt:
+        omt = omt.replace("using Wobble;", "using Wobble;\nusing Wobble.Platform;", 1)
+        om_changed = True
     old_v18_guard = (
         "            if (global::System.OperatingSystem.IsAndroid() && !SteamManager.IsInitialized)\n"
         "            {\n"
@@ -3410,36 +3582,376 @@ if om_cs.is_file():
     if old_v18_guard in omt:
         omt = omt.replace(old_v18_guard, "", 1)
         om_changed = True
-    old_om_login = (
-        "        public static void Login()\n"
-        "        {\n"
-        "            if (Status.Value != ConnectionStatus.Disconnected)\n"
-        "                return;"
+    old_om_login_full = """        public static void Login()
+        {
+            if (Status.Value != ConnectionStatus.Disconnected)
+                return;
+
+            Logger.Important($"Attempting to log into the Quaver server...", LogType.Network);
+
+            // Create the new online client and subscribe to all of its online events.
+            if (Client == null)
+            {
+                Client = new OnlineClient();
+                SubscribeToEvents();
+            }
+
+            // TODO: Replace with some backend request to check if users have accepted both.
+            if (!ConfigManager.AcceptedTermsAndPrivacyPolicy.Value)
+            {
+                Logger.Important($"Player needs to accept TOS & Privacy Policy...", LogType.Runtime);
+
+                DialogManager.Show(new LoadingDialog("PLEASE WAIT", "Loading Terms of Service. Please wait...", () =>
+                {
+                    try
+                    {
+                        var dialog = new TermsOfServiceDialog();
+                        DialogManager.Show(dialog);
+                    }
+                    catch (Exception e)
+                    {
+                        Logger.Error(e, LogType.Runtime);
+                        NotificationManager.Show(NotificationLevel.Error, "There was an issue while fetching the Terms of Service document.");
+                    }
+                }));
+
+                return;
+            }
+
+            // Initiate the connection to the game server.
+            Client.Connect(SteamUser.GetSteamID().m_SteamID, SteamFriends.GetPersonaName(), false);
+        }"""
+    old_om_login_patched = old_om_login_full.replace(
+        "Client.Connect(SteamUser.GetSteamID().m_SteamID, SteamFriends.GetPersonaName(), false);",
+        "Client.Connect(SteamManager.GetSteamIdOrZero(), SteamManager.GetPersonaNameOrDefault(), false);",
     )
-    new_om_login = (
-        "        public static void Login()\n"
-        "        {\n"
-        "            if (Status.Value != ConnectionStatus.Disconnected)\n"
-        "                return;\n\n"
-        "#if ANDROID\n"
-        "            if (!SteamManager.IsAuthenticated)\n"
-        "            {\n"
-        '                global::Android.Util.Log.Warn("QuaverSteam", "OnlineManager.Login omitido en Android (sesión Steam no autenticada aún).");\n'
-        '                Logger.Warning("Online login skipped on Android (Steam not authenticated).", LogType.Network);\n'
-        "                return;\n"
-        "            }\n"
-        "#endif"
-    )
-    if old_om_login in omt and "Steam not authenticated" not in omt:
-        omt = omt.replace(old_om_login, new_om_login, 1)
-        om_changed = True
-    old_om = "Client.Connect(SteamUser.GetSteamID().m_SteamID, SteamFriends.GetPersonaName(), false);"
-    new_om = "Client.Connect(SteamManager.GetSteamIdOrZero(), SteamManager.GetPersonaNameOrDefault(), false);"
-    if old_om in omt:
-        omt = omt.replace(old_om, new_om, 1)
-        om_changed = True
+    new_om_login_full = """        public static void Login() => LoginInternal(false);
+
+        public static void LoginFromUi() => LoginInternal(true);
+
+        private static void LoginInternal(bool userInitiated)
+        {
+            if (Status.Value != ConnectionStatus.Disconnected)
+                return;
+
+#if ANDROID
+            if (!SteamManager.IsAuthenticated)
+            {
+                global::Android.Util.Log.Warn("QuaverSteam", "OnlineManager.Login: sesión Steam no autenticada aún.");
+                Logger.Warning("Online login skipped on Android (Steam not authenticated).", LogType.Network);
+                if (userInitiated)
+                {
+                    NotificationManager.Show(NotificationLevel.Info, "Conecta tu cuenta de Steam para acceder a Workshop (mapas y skins).");
+                    SteamManager.ShowLoginDialog(() =>
+                    {
+                        if (SteamManager.IsAuthenticated)
+                            NotificationManager.Show(NotificationLevel.Success, $"Steam conectado como {SteamManager.GetPersonaNameOrDefault()}");
+                    });
+                }
+                return;
+            }
+#endif
+
+            Logger.Important($"Attempting to log into the Quaver server...", LogType.Network);
+
+            try
+            {
+                if (Client == null)
+                {
+                    Client = new OnlineClient();
+                    SubscribeToEvents();
+                }
+
+#if !ANDROID
+                if (!ConfigManager.AcceptedTermsAndPrivacyPolicy.Value)
+                {
+                    Logger.Important($"Player needs to accept TOS & Privacy Policy...", LogType.Runtime);
+
+                    DialogManager.Show(new LoadingDialog("PLEASE WAIT", "Loading Terms of Service. Please wait...", () =>
+                    {
+                        try
+                        {
+                            var dialog = new TermsOfServiceDialog();
+                            DialogManager.Show(dialog);
+                        }
+                        catch (Exception e)
+                        {
+                            Logger.Error(e, LogType.Runtime);
+                            NotificationManager.Show(NotificationLevel.Error, "There was an issue while fetching the Terms of Service document.");
+                        }
+                    }));
+
+                    return;
+                }
+#endif
+
+                Client.Connect(SteamManager.GetSteamIdOrZero(), SteamManager.GetPersonaNameOrDefault(), false);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, LogType.Network);
+#if ANDROID
+                if (userInitiated)
+                    NotificationManager.Show(NotificationLevel.Warning, "No se pudo conectar al servidor online de Quaver.");
+#endif
+            }
+
+#if ANDROID
+            if (userInitiated && Status.Value == ConnectionStatus.Disconnected)
+            {
+                var steamUser = SteamManager.GetPersonaNameOrDefault();
+                if (AndroidPlatformBridge.ChoiceDialogHandler != null)
+                {
+                    AndroidPlatformBridge.ChoiceDialogHandler(
+                        $"Steam conectado: {steamUser}",
+                        "Tu cuenta de Steam está activa en Android.\\n\\nEl servidor multijugador oficial de Quaver requiere la build cerrada de PC, pero ya puedes usar Steam Workshop para descargar e instalar mapas y skins.",
+                        "Abrir Steam Workshop",
+                        "Cambiar cuenta Steam",
+                        "Cerrar",
+                        choice =>
+                        {
+                            if (choice == 0)
+                            {
+                                var game = GameBase.Game as QuaverGame;
+                                if (game?.CurrentScreen != null && !game.CurrentScreen.Exiting)
+                                    game.ScheduleRenderTargetDraw(() =>
+                                    {
+                                        if (game.CurrentScreen != null && !game.CurrentScreen.Exiting)
+                                            game.CurrentScreen.Exit(() => new global::Quaver.Shared.Screens.Workshop.SteamWorkshopScreen());
+                                    });
+                            }
+                            else if (choice == 1)
+                            {
+                                SteamManager.ShowLoginDialog();
+                            }
+                        });
+                }
+                else
+                {
+                    NotificationManager.Show(NotificationLevel.Info,
+                        $"Steam conectado ({steamUser}). Usa Steam Workshop para descargar mapas y skins.");
+                }
+            }
+#endif
+        }"""
+    if "LoginFromUi" not in omt:
+        if old_om_login_full in omt:
+            omt = omt.replace(old_om_login_full, new_om_login_full, 1)
+            om_changed = True
+        elif old_om_login_patched in omt:
+            omt = omt.replace(old_om_login_patched, new_om_login_full, 1)
+            om_changed = True
     if om_changed:
         om_cs.write_text(omt, encoding="utf-8")
+
+# 16b) UI MainMenu V1/V2: mostrar estado de Steam y conectar botones LOG IN con OnlineManager.LoginFromUi()
+up_lo_cs = root / "Quaver.Shared" / "Graphics" / "Playercards" / "UserPlayercardLoggedOut.cs"
+if up_lo_cs.is_file():
+    uplt = up_lo_cs.read_text(encoding="utf-8-sig")
+    if "LoginFromUi" not in uplt:
+        uplt = uplt.replace(
+            "OnlineManager.Status.ValueChanged += OnConnectionStatusChanged;",
+            "OnlineManager.Status.ValueChanged += OnConnectionStatusChanged;\n#if ANDROID\n            SteamManager.SteamStateChanged += OnSteamStateChanged;\n#endif",
+            1,
+        )
+        uplt = uplt.replace(
+            "OnlineManager.Status.ValueChanged -= OnConnectionStatusChanged;",
+            "OnlineManager.Status.ValueChanged -= OnConnectionStatusChanged;\n#if ANDROID\n            SteamManager.SteamStateChanged -= OnSteamStateChanged;\n#endif",
+            1,
+        )
+        uplt = uplt.replace("OnlineManager.Login()", "OnlineManager.LoginFromUi()", 1)
+        uplt = uplt.replace(
+            '                    Status.Text = "Disconnected from the server.";',
+            """#if ANDROID
+                    Status.Text = SteamManager.IsAuthenticated
+                        ? $"Steam: {SteamManager.GetPersonaNameOrDefault()}"
+                        : "Sin sesión Steam (toca LOG IN)";
+#else
+                    Status.Text = "Disconnected from the server.";
+#endif""",
+            1,
+        )
+        uplt = uplt.replace(
+            "        private void OnConnectionStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> e)\n            => UpdateText();",
+            "        private void OnConnectionStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> e)\n            => UpdateText();\n\n#if ANDROID\n        private void OnSteamStateChanged(bool _) => UpdateText();\n#endif",
+            1,
+        )
+        up_lo_cs.write_text(uplt, encoding="utf-8")
+
+dlu_cs = root / "Quaver.Shared" / "Graphics" / "Menu" / "Border" / "Components" / "Users" / "DrawableLoggedInUser.cs"
+if dlu_cs.is_file():
+    dlut = dlu_cs.read_text(encoding="utf-8-sig")
+    if "OnSteamStateChanged" not in dlut:
+        dlut = dlut.replace(
+            "OnlineManager.Status.ValueChanged += OnOnlineStatusChanged;",
+            "OnlineManager.Status.ValueChanged += OnOnlineStatusChanged;\n#if ANDROID\n            SteamManager.SteamStateChanged += OnSteamStateChanged;\n#endif",
+            1,
+        )
+        dlut = dlut.replace(
+            "OnlineManager.Status.ValueChanged -= OnOnlineStatusChanged;",
+            "OnlineManager.Status.ValueChanged -= OnOnlineStatusChanged;\n#if ANDROID\n            SteamManager.SteamStateChanged -= OnSteamStateChanged;\n#endif",
+            1,
+        )
+        dlut = dlut.replace(
+            'Username.Text = OnlineManager.Connected ? ConfigManager.Username?.Value : "Login";',
+            """#if ANDROID
+            Username.Text = OnlineManager.Connected
+                ? ConfigManager.Username?.Value
+                : (SteamManager.IsAuthenticated ? $"Steam: {SteamManager.GetPersonaNameOrDefault()}" : "Login");
+#else
+            Username.Text = OnlineManager.Connected ? ConfigManager.Username?.Value : "Login";
+#endif""",
+            1,
+        )
+        dlut = dlut.replace(
+            "        private void OnOnlineStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> e)\n            => UpdateText();",
+            "        private void OnOnlineStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> e)\n            => UpdateText();\n\n#if ANDROID\n        private void OnSteamStateChanged(bool _) => UpdateText();\n#endif",
+            1,
+        )
+        dlu_cs.write_text(dlut, encoding="utf-8")
+
+v2_drop_cs = root / "Quaver.Shared" / "Screens" / "V2" / "UI" / "LoggedInUserDropdown.cs"
+if v2_drop_cs.is_file():
+    v2dt = v2_drop_cs.read_text(encoding="utf-8-sig")
+    if "LoginFromUi" not in v2dt:
+        v2dt = v2dt.replace("OnlineManager.Login()", "OnlineManager.LoginFromUi()", 1)
+        v2dt = v2dt.replace(
+            "SteamManager.SteamUserAvatarLoaded += OnSteamAvatarLoaded;",
+            "SteamManager.SteamUserAvatarLoaded += OnSteamAvatarLoaded;\n#if ANDROID\n            SteamManager.SteamStateChanged += OnSteamStateChanged;\n#endif",
+            1,
+        )
+        v2dt = v2dt.replace(
+            "SteamManager.SteamUserAvatarLoaded -= OnSteamAvatarLoaded;",
+            "SteamManager.SteamUserAvatarLoaded -= OnSteamAvatarLoaded;\n#if ANDROID\n            SteamManager.SteamStateChanged -= OnSteamStateChanged;\n#endif",
+            1,
+        )
+        v2dt = v2dt.replace(
+            "            OfflineAvatar.SetSource(OfflineAvatarTexture);\n            OfflineStatus.Text = GetConnectionStatusText();",
+            """            OfflineAvatar.SetSource(OfflineAvatarTexture);
+#if ANDROID
+            OfflineTitle.Text = SteamManager.IsAuthenticated
+                ? $"Steam: {SteamManager.GetPersonaNameOrDefault()}"
+                : "Steam Login";
+#endif
+            OfflineStatus.Text = GetConnectionStatusText();""",
+            1,
+        )
+        v2dt = v2dt.replace(
+            '                default:\n                    return "Disconnected from the server.";',
+            """                default:
+#if ANDROID
+                    return SteamManager.IsAuthenticated
+                        ? "Sesión Steam activa (Workshop listo)"
+                        : "Toca el botón para conectar tu cuenta Steam";
+#else
+                    return "Disconnected from the server.";
+#endif""",
+            1,
+        )
+        v2dt = v2dt.replace(
+            "        private void OnConnectionStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> args) =>\n            StateDirty = true;",
+            "        private void OnConnectionStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> args) =>\n            StateDirty = true;\n\n#if ANDROID\n        private void OnSteamStateChanged(bool _) => StateDirty = true;\n#endif",
+            1,
+        )
+        v2_drop_cs.write_text(v2dt, encoding="utf-8")
+
+v2_nav_cs = root / "Quaver.Shared" / "Screens" / "V2" / "UI" / "ScreenNavigation.cs"
+if v2_nav_cs.is_file():
+    v2nt = v2_nav_cs.read_text(encoding="utf-8-sig")
+    if "OnSteamStateChanged" not in v2nt:
+        v2nt = v2nt.replace(
+            "SteamManager.SteamUserAvatarLoaded += OnSteamAvatarLoaded;",
+            "SteamManager.SteamUserAvatarLoaded += OnSteamAvatarLoaded;\n#if ANDROID\n                global::Quaver.Shared.Online.SteamManager.SteamStateChanged += OnSteamStateChanged;\n#endif",
+            1,
+        )
+        v2nt = v2nt.replace(
+            "SteamManager.SteamUserAvatarLoaded -= OnSteamAvatarLoaded;",
+            "SteamManager.SteamUserAvatarLoaded -= OnSteamAvatarLoaded;\n#if ANDROID\n                global::Quaver.Shared.Online.SteamManager.SteamStateChanged -= OnSteamStateChanged;\n#endif",
+            1,
+        )
+        v2nt = v2nt.replace(
+            '            private static string GetDisplayUsername(bool connected) => connected\n                ? OnlineManager.Self?.OnlineUser?.Username ?? ConfigManager.Username.Value ?? "Player"\n                : "Login";',
+            """            private static string GetDisplayUsername(bool connected)
+            {
+                if (connected)
+                    return OnlineManager.Self?.OnlineUser?.Username ?? ConfigManager.Username.Value ?? "Player";
+#if ANDROID
+                if (global::Quaver.Shared.Online.SteamManager.IsAuthenticated)
+                    return $"Steam: {global::Quaver.Shared.Online.SteamManager.GetPersonaNameOrDefault()}";
+#endif
+                return "Login";
+            }""",
+            1,
+        )
+        v2nt = v2nt.replace(
+            "            private void OnOnlineStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> args) =>\n                UpdateProfile();",
+            "            private void OnOnlineStatusChanged(object sender, BindableValueChangedEventArgs<ConnectionStatus> args) =>\n                UpdateProfile();\n\n#if ANDROID\n            private void OnSteamStateChanged(bool _) => ScheduleUpdate(UpdateProfile);\n#endif",
+            1,
+        )
+        v2_nav_cs.write_text(v2nt, encoding="utf-8")
+
+for rel_login_ui in (
+    "Quaver.Shared/Graphics/Online/OnlinePlayercard.cs",
+    "Quaver.Shared/Graphics/Dialogs/Online/TermsOfServiceDialog.cs",
+):
+    lp = root / rel_login_ui
+    if lp.is_file():
+        lpt = lp.read_text(encoding="utf-8-sig")
+        if "OnlineManager.LoginFromUi" not in lpt and "OnlineManager.Login" in lpt:
+            lpt = lpt.replace("OnlineManager.Login()", "OnlineManager.LoginFromUi()").replace("OnlineManager.Login)", "OnlineManager.LoginFromUi)")
+            lp.write_text(lpt, encoding="utf-8")
+
+mdm_cs = root / "Quaver.Shared" / "Screens" / "Download" / "MapsetDownloadManager.cs"
+if mdm_cs.is_file():
+    mdmt = mdm_cs.read_text(encoding="utf-8-sig")
+    if "AndroidPlatformBridge.ChoiceDialogHandler" not in mdmt:
+        mdmt = mdmt.replace(
+            "using Wobble;",
+            "using Wobble;\nusing Wobble.Platform;",
+            1,
+        )
+        old_mdm_err = """            // Require login in order to download.
+            if (!OnlineManager.Connected)
+            {
+                NotificationManager.Show(NotificationLevel.Error, "You must be logged in to download mapsets!");
+                return null;
+            }"""
+        new_mdm_err = """            // Require login in order to download.
+            if (!OnlineManager.Connected)
+            {
+#if ANDROID
+                if (AndroidPlatformBridge.ChoiceDialogHandler != null)
+                {
+                    AndroidPlatformBridge.ChoiceDialogHandler(
+                        "Descargar mapa",
+                        $"La descarga directa in-game desde quavergame.com requiere la build cerrada de PC.\\n\\nPuedes descargar '{artist} - {title}' desde quavergame.com en el navegador (con tu cuenta Steam) o buscar mapas y packs en Steam Workshop.",
+                        "Abrir quavergame.com",
+                        "Abrir Steam Workshop",
+                        "Cerrar",
+                        choice =>
+                        {
+                            if (choice == 0)
+                                Helpers.BrowserHelper.OpenURL($"https://quavergame.com/mapsets/{id}", true);
+                            else if (choice == 1)
+                            {
+                                var game = GameBase.Game as QuaverGame;
+                                if (game?.CurrentScreen != null && !game.CurrentScreen.Exiting)
+                                    game.ScheduleRenderTargetDraw(() =>
+                                    {
+                                        if (game.CurrentScreen != null && !game.CurrentScreen.Exiting)
+                                            game.CurrentScreen.Exit(() => new global::Quaver.Shared.Screens.Workshop.SteamWorkshopScreen());
+                                    });
+                            }
+                        });
+                    return null;
+                }
+#endif
+                NotificationManager.Show(NotificationLevel.Error, "You must be logged in to download mapsets!");
+                return null;
+            }"""
+        if old_mdm_err in mdmt:
+            mdmt = mdmt.replace(old_mdm_err, new_mdm_err, 1)
+            mdm_cs.write_text(mdmt, encoding="utf-8")
 
 ld_cs = root / "Quaver.Shared" / "Graphics" / "LoadingDialog.cs"
 if ld_cs.is_file():
@@ -3545,8 +4057,10 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using System.IO.Compression;
 using Quaver.Shared.Config;
 using Quaver.Shared.Database.Maps;
+using Quaver.Shared.Graphics.Transitions;
 using Quaver.Shared.Skinning;
 using SharpCompress.Archives;
 using SharpCompress.Common;
@@ -3978,7 +4492,7 @@ namespace Quaver.Shared.Online.Workshop
                     try
                     {
                         var servers = cfg.ServerList.GetAllEndPoints();
-                        if (servers == null || !servers.Any(s => (s.ProtocolTypes & prot) != 0))
+                        if (i > 0 || servers == null || !servers.Any(s => (s.ProtocolTypes & prot) != 0))
                             await SteamDirectory.LoadAsync(cfg, ct).ConfigureAwait(false);
                     }
                     catch { }
@@ -4407,7 +4921,7 @@ namespace Quaver.Shared.Online.Workshop
                 page = (uint)Math.Max(1, page),
                 numperpage = 20,
                 appid = QuaverAppId,
-                days = 30,
+                days = queryType == 3u ? 30u : 0u,
                 search_text = searchText?.Trim() ?? string.Empty,
                 return_tags = true,
                 return_short_description = true,
@@ -4682,9 +5196,18 @@ namespace Quaver.Shared.Online.Workshop
                 throw new InvalidOperationException("No se encontraron servidores CDN de SteamPipe disponibles.");
 
             onProgress?.Invoke(0.12f, $"Solicitando código de manifiesto {manifestId}...");
-            var requestCode = await _steamContent.GetManifestRequestCode(QuaverWorkshopDepotId, QuaverAppId, manifestId, "public").ConfigureAwait(false);
-            if (requestCode == 0)
-                requestCode = await _steamContent.GetManifestRequestCode(QuaverWorkshopDepotId, QuaverAppId, manifestId, string.Empty).ConfigureAwait(false);
+            ulong requestCode = 0;
+            try
+            {
+                requestCode = await _steamContent.GetManifestRequestCode(QuaverWorkshopDepotId, QuaverAppId, manifestId, "public").ConfigureAwait(false);
+                if (requestCode == 0)
+                    requestCode = await _steamContent.GetManifestRequestCode(QuaverWorkshopDepotId, QuaverAppId, manifestId, string.Empty).ConfigureAwait(false);
+            }
+            catch
+            {
+                try { requestCode = await _steamContent.GetManifestRequestCode(QuaverWorkshopDepotId, QuaverAppId, manifestId, string.Empty).ConfigureAwait(false); }
+                catch { requestCode = 0; }
+            }
 
             using var cdnClient = new global::SteamKit2.CDN.Client(_client);
 
@@ -4841,9 +5364,10 @@ namespace Quaver.Shared.Online.Workshop
 
             if (keyCb.Result != EResult.OK || keyCb.DepotKey == null || keyCb.DepotKey.Length == 0)
             {
-                if (!IsAuthenticated)
-                    throw new InvalidOperationException($"Steam rechazó la clave del depot ({keyCb.Result}). Inicia sesión con tu cuenta de Steam.");
-                throw new InvalidOperationException($"No se pudo obtener la clave del depot {depotId}: {keyCb.Result}");
+                if (keyCb.Result == EResult.AccessDenied && !IsAuthenticated)
+                    throw new InvalidOperationException($"Steam requiere iniciar sesión con tu cuenta para descargar este elemento ({keyCb.Result}).");
+                Logger.Warning($"GetDepotDecryptionKey devolvió {keyCb.Result}; intentando descarga sin cifrado de manifiesto...", LogType.Network);
+                return null;
             }
 
             _depotKeys[depotId] = keyCb.DepotKey;
@@ -4888,6 +5412,32 @@ namespace Quaver.Shared.Online.Workshop
             var pluginFiles = allFiles.Where(f =>
                 string.Equals(Path.GetFileName(f), "settings.ini", StringComparison.OrdinalIgnoreCase)).ToList();
 
+            if (mapArchives.Count == 0 && looseQuaFiles.Count == 0 && qsSkins.Count == 0 && skinConfigs.Count == 0 && pluginFiles.Count == 0)
+            {
+                var zips = allFiles.Where(f => f.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)).ToList();
+                if (zips.Count > 0)
+                {
+                    foreach (var zp in zips)
+                    {
+                        try
+                        {
+                            ExtractArchiveToDirectory(zp, stagingDir);
+                            File.Delete(zp);
+                        }
+                        catch { }
+                    }
+                    allFiles = Directory.GetFiles(stagingDir, "*", SearchOption.AllDirectories);
+                    mapArchives = allFiles.Where(IsMapArchiveFile).ToList();
+                    looseQuaFiles = allFiles.Where(f => f.EndsWith(".qua", StringComparison.OrdinalIgnoreCase)).ToList();
+                    qsSkins = allFiles.Where(f => f.EndsWith(".qs", StringComparison.OrdinalIgnoreCase)).ToList();
+                    skinConfigs = allFiles.Where(f =>
+                        string.Equals(Path.GetFileName(f), "skin.ini", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(Path.GetFileName(f), "skin.yml", StringComparison.OrdinalIgnoreCase)).ToList();
+                    pluginFiles = allFiles.Where(f =>
+                        string.Equals(Path.GetFileName(f), "settings.ini", StringComparison.OrdinalIgnoreCase)).ToList();
+                }
+            }
+
             var queuedMaps = false;
             var hasSkin = false;
             var category = "Recurso";
@@ -4900,20 +5450,35 @@ namespace Quaver.Shared.Online.Workshop
 
                 foreach (var archive in mapArchives)
                 {
-                    var dest = Path.Combine(songsRoot, $"Workshop_{item.PublishedFileId}_{Path.GetFileName(archive)}");
+                    var ext = Path.GetExtension(archive).ToLowerInvariant();
+                    var baseName = SanitizeFileName(Path.GetFileNameWithoutExtension(archive));
+                    var dest = Path.Combine(songsRoot, $"Workshop_{item.PublishedFileId}_{baseName}{ext}");
                     File.Copy(archive, dest, true);
                     MapsetImporter.ImportFile(dest, true);
+                    finalInstallPath = dest;
                 }
 
                 if (looseQuaFiles.Count > 0)
                 {
-                    var mapFolderName = $"{SanitizeFileName(item.Title)}_{item.PublishedFileId}";
-                    var songDestDir = Path.Combine(songsRoot, mapFolderName);
-                    if (Directory.Exists(songDestDir))
-                        Directory.Delete(songDestDir, true);
-                    CopyDirectory(stagingDir, songDestDir);
-                    MapsetImporter.ImportFile(songDestDir, true);
-                    finalInstallPath = songDestDir;
+                    var quaDirs = looseQuaFiles
+                        .Select(Path.GetDirectoryName)
+                        .Where(d => !string.IsNullOrEmpty(d))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    if (quaDirs.Count == 0)
+                        quaDirs.Add(stagingDir);
+
+                    for (var qi = 0; qi < quaDirs.Count; qi++)
+                    {
+                        var srcDir = quaDirs[qi];
+                        var suffix = quaDirs.Count > 1 ? $"_{qi + 1}_{SanitizeFileName(Path.GetFileName(srcDir))}" : string.Empty;
+                        var qpPath = Path.Combine(songsRoot, $"Workshop_{item.PublishedFileId}_{SanitizeFileName(item.Title)}{suffix}.qp");
+                        if (File.Exists(qpPath))
+                            File.Delete(qpPath);
+                        ZipFile.CreateFromDirectory(srcDir, qpPath, CompressionLevel.Fastest, false);
+                        MapsetImporter.ImportFile(qpPath, true);
+                        finalInstallPath = qpPath;
+                    }
                 }
             }
 
@@ -4928,12 +5493,32 @@ namespace Quaver.Shared.Online.Workshop
                 if (qsSkins.Count > 0 && skinConfigs.Count == 0)
                 {
                     ExtractArchiveToDirectory(qsSkins[0], finalWorkshopDir);
+                    if (!File.Exists(Path.Combine(finalWorkshopDir, "skin.ini")) && !File.Exists(Path.Combine(finalWorkshopDir, "skin.yml")))
+                    {
+                        var nestedCfg = Directory.GetFiles(finalWorkshopDir, "*", SearchOption.AllDirectories)
+                            .FirstOrDefault(f =>
+                                string.Equals(Path.GetFileName(f), "skin.ini", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(Path.GetFileName(f), "skin.yml", StringComparison.OrdinalIgnoreCase));
+                        var nestedDir = nestedCfg != null ? Path.GetDirectoryName(nestedCfg) : null;
+                        if (!string.IsNullOrEmpty(nestedDir) && !string.Equals(nestedDir, finalWorkshopDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var tmpPromote = finalWorkshopDir + "_promote";
+                            if (Directory.Exists(tmpPromote))
+                                Directory.Delete(tmpPromote, true);
+                            CopyDirectory(nestedDir, tmpPromote);
+                            Directory.Delete(finalWorkshopDir, true);
+                            CopyDirectory(tmpPromote, finalWorkshopDir);
+                            Directory.Delete(tmpPromote, true);
+                        }
+                    }
                 }
                 else
                 {
                     var skinRoot = Path.GetDirectoryName(skinConfigs[0]) ?? stagingDir;
                     CopyDirectory(skinRoot, finalWorkshopDir);
                 }
+
+                NormalizeSkinConfigCasing(finalWorkshopDir);
                 finalInstallPath = finalWorkshopDir;
             }
             else if (pluginFiles.Count > 0)
@@ -4986,14 +5571,44 @@ namespace Quaver.Shared.Online.Workshop
             };
         }
 
+        public static void NormalizeSkinConfigCasing(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir))
+                    return;
+                foreach (var candidate in Directory.GetFiles(dir))
+                {
+                    var fileName = Path.GetFileName(candidate);
+                    if (string.Equals(fileName, "skin.ini", StringComparison.OrdinalIgnoreCase) && fileName != "skin.ini")
+                    {
+                        var lower = Path.Combine(dir, "skin.ini");
+                        if (!File.Exists(lower))
+                            File.Move(candidate, lower);
+                    }
+                    else if (string.Equals(fileName, "skin.yml", StringComparison.OrdinalIgnoreCase) && fileName != "skin.yml")
+                    {
+                        var lower = Path.Combine(dir, "skin.yml");
+                        if (!File.Exists(lower))
+                            File.Move(candidate, lower);
+                    }
+                }
+            }
+            catch { }
+        }
+
         public bool TryApplyWorkshopSkin(ulong publishedFileId)
         {
             var dir = Path.Combine(GetWorkshopRootDir(), publishedFileId.ToString());
+            NormalizeSkinConfigCasing(dir);
             if (!File.Exists(Path.Combine(dir, "skin.ini")) && !File.Exists(Path.Combine(dir, "skin.yml")))
                 return false;
 
-            ConfigManager.UseSteamWorkshopSkin.Value = true;
-            ConfigManager.Skin.Value = publishedFileId.ToString();
+            if (ConfigManager.UseSteamWorkshopSkin != null)
+                ConfigManager.UseSteamWorkshopSkin.Value = true;
+            if (ConfigManager.Skin != null)
+                ConfigManager.Skin.Value = publishedFileId.ToString();
+            Transitioner.FadeIn();
             SkinManager.TimeSkinReloadRequested = GameBase.Game.TimeRunning;
             return true;
         }
@@ -5148,7 +5763,7 @@ namespace Quaver.Shared.Online.Workshop
             if (ulong.TryParse(trimmed, out var direct) && direct > 10000)
                 return direct;
 
-            var m = Regex.Match(trimmed, @"(?:filedetails/\?id=|sharedfiles/\?id=)(\d+)");
+            var m = Regex.Match(trimmed, @"(?:[?&]id=|CommunityFilePage/)(\d+)", RegexOptions.IgnoreCase);
             if (m.Success && ulong.TryParse(m.Groups[1].Value, out var urlId))
                 return urlId;
 
@@ -5222,6 +5837,123 @@ namespace Quaver.Shared.Online.Workshop
     encoding="utf-8",
 )
 
+skin_store_cs = root / "Quaver.Shared" / "Skinning" / "SkinStore.cs"
+if skin_store_cs.is_file():
+    sst = skin_store_cs.read_text(encoding="utf-8-sig")
+    ss_changed = False
+    old_ss_load = """            const string name = "skin.ini";
+
+            if (!File.Exists($"{Dir}/{name}"))
+                return;
+
+            try
+            {
+                Config = new IniFileParser.IniFileParser(new ConcatenateDuplicatedKeysIniDataParser()).ReadFile($"{Dir}/{name}");
+
+                // Parse very general things in config.
+                Name = ConfigHelper.ReadString(Name, Config["General"]["Name"]);
+                Author = ConfigHelper.ReadString(Author, Config["General"]["Author"]);
+                Version = ConfigHelper.ReadString(Version, Config["General"]["Version"]);
+                CenterCursor = ConfigHelper.ReadBool(false, Config["General"]["CenterCursor"]);
+                UseSkinBackgrounds = ConfigHelper.ReadBool(false, Config["General"]["UseSkinBackgrounds"]);
+            }"""
+    new_ss_load = """            var iniPath = Directory.Exists(Dir)
+                ? Directory.GetFiles(Dir).FirstOrDefault(f => string.Equals(Path.GetFileName(f), "skin.ini", StringComparison.OrdinalIgnoreCase))
+                : null;
+
+            if (string.IsNullOrEmpty(iniPath) || !File.Exists(iniPath))
+                return;
+
+            try
+            {
+                Config = new IniFileParser.IniFileParser(new ConcatenateDuplicatedKeysIniDataParser()).ReadFile(iniPath);
+
+                // Parse very general things in config.
+                var general = Config["General"];
+                if (general != null)
+                {
+                    Name = ConfigHelper.ReadString(Name, general["Name"]);
+                    Author = ConfigHelper.ReadString(Author, general["Author"]);
+                    Version = ConfigHelper.ReadString(Version, general["Version"]);
+                    CenterCursor = ConfigHelper.ReadBool(false, general["CenterCursor"]);
+                    UseSkinBackgrounds = ConfigHelper.ReadBool(false, general["UseSkinBackgrounds"]);
+                }
+            }"""
+    if old_ss_load in sst:
+        sst = sst.replace(old_ss_load, new_ss_load, 1)
+        ss_changed = True
+    old_ss_get = """            foreach (var directory in workshopDirectories)
+            {
+                if (File.Exists($"{directory}/skin.ini"))
+                {
+                    try
+                    {
+                        var data = new IniFileParser.IniFileParser(new ConcatenateDuplicatedKeysIniDataParser())
+                            .ReadFile($"{directory}/skin.ini")["General"];
+                        if (data["Name"] != null)
+                            workshopList.Add($"{data["Name"]} <{new DirectoryInfo(directory).Name}>");
+                    }
+                    catch (ParsingException e)
+                    {
+                        Logger.Error($"Workshop skin at {directory} has an invalid skin.ini: {e}", LogType.Runtime);
+                        NotificationManager.Show(NotificationLevel.Error,
+                            $"Could not load workshop skin {new DirectoryInfo(directory).Name} because it contains errors!");
+                        workshopList.Add($"Unknown <{new DirectoryInfo(directory).Name}>");
+                    }
+                }
+                else if (File.Exists($"{directory}/skin.yml"))
+                {
+                    var directoryName = new DirectoryInfo(directory).Name;
+                    workshopList.Add($"{directoryName} <{directoryName}>");
+                }
+            }"""
+    new_ss_get = """            foreach (var directory in workshopDirectories)
+            {
+                var dirName = new DirectoryInfo(directory).Name;
+                var files = Directory.GetFiles(directory);
+                var iniFile = files.FirstOrDefault(f => string.Equals(Path.GetFileName(f), "skin.ini", StringComparison.OrdinalIgnoreCase));
+                var ymlFile = files.FirstOrDefault(f => string.Equals(Path.GetFileName(f), "skin.yml", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(iniFile))
+                {
+                    try
+                    {
+                        var data = new IniFileParser.IniFileParser(new ConcatenateDuplicatedKeysIniDataParser())
+                            .ReadFile(iniFile)["General"];
+                        var disp = data?["Name"];
+                        workshopList.Add($"{(!string.IsNullOrWhiteSpace(disp) ? disp : dirName)} <{dirName}>");
+                    }
+                    catch (ParsingException e)
+                    {
+                        Logger.Error($"Workshop skin at {directory} has an invalid skin.ini: {e}", LogType.Runtime);
+                        NotificationManager.Show(NotificationLevel.Error,
+                            $"Could not load workshop skin {dirName} because it contains errors!");
+                        workshopList.Add($"Unknown <{dirName}>");
+                    }
+                }
+                else if (!string.IsNullOrEmpty(ymlFile))
+                {
+                    workshopList.Add($"{dirName} <{dirName}>");
+                }
+            }"""
+    if old_ss_get in sst:
+        sst = sst.replace(old_ss_get, new_ss_get, 1)
+        ss_changed = True
+    if ss_changed:
+        skin_store_cs.write_text(sst, encoding="utf-8")
+
+sm_skin_cs = root / "Quaver.Shared" / "Skinning" / "SkinManager.cs"
+if sm_skin_cs.is_file():
+    smt = sm_skin_cs.read_text(encoding="utf-8-sig")
+    old_sm_import = """                    // Reload the skin.
+                    ConfigManager.Skin.Value = skinName;"""
+    new_sm_import = """                    // Reload the skin.
+                    if (ConfigManager.UseSteamWorkshopSkin != null)
+                        ConfigManager.UseSteamWorkshopSkin.Value = false;
+                    ConfigManager.Skin.Value = skinName;"""
+    if old_sm_import in smt and "ConfigManager.UseSteamWorkshopSkin.Value = false;" not in smt:
+        smt = smt.replace(old_sm_import, new_sm_import, 1)
+        sm_skin_cs.write_text(smt, encoding="utf-8")
+
 # 19) UI de Steam Auth (SteamAuthDialog.cs) y Navegador/Descargador Workshop (SteamWorkshopScreen.cs + SteamWorkshopScreenView.cs)
 wui_dir = root / "Quaver.Shared" / "Screens" / "Workshop"
 wui_dir.mkdir(parents=True, exist_ok=True)
@@ -5278,8 +6010,11 @@ namespace Quaver.Shared.Screens.Workshop
         private ImageButton _openSteamAppBtn;
         private ImageButton _copyUrlBtn;
         private ImageButton _refreshQrBtn;
+        private ImageButton _useCodeFallbackBtn;
 
         private TaskCompletionSource<string> _guardTcs;
+        private volatile bool _forceCodeMode;
+        private long _authAttemptEpoch;
 
         public SteamAuthDialog(Action onAuthenticated = null) : base(0.78f)
         {
@@ -5340,6 +6075,13 @@ namespace Quaver.Shared.Screens.Workshop
                 (o, e) => StartAnonymous());
             anonBtn.Alignment = Alignment.BotLeft;
             anonBtn.Position = new ScalableVector2(30, -24);
+
+            _useCodeFallbackBtn = CreateStyledButton(_panel, "USAR CÓDIGO 2FA (5 LETRAS)", new ScalableVector2(380, 46),
+                ColorHelper.HexToColor("#B45309"), ColorHelper.HexToColor("#FBBF24"),
+                (o, e) => StartCredentialsLogin(true));
+            _useCodeFallbackBtn.Alignment = Alignment.BotRight;
+            _useCodeFallbackBtn.Position = new ScalableVector2(-30, -24);
+            _useCodeFallbackBtn.Visible = false;
 
             SwitchMode(false);
         }
@@ -5457,6 +6199,8 @@ namespace Quaver.Shared.Screens.Workshop
                 {
                     if (!string.IsNullOrEmpty(_currentChallengeUrl))
                         BrowserHelper.OpenURL(_currentChallengeUrl, true);
+                    else
+                        SetStatus("Generando enlace de confirmación, espera 1 segundo...", ColorHelper.HexToColor("#FBBF24"));
                 });
             _openSteamAppBtn.Position = new ScalableVector2(0, 178);
 
@@ -5490,14 +6234,96 @@ namespace Quaver.Shared.Screens.Workshop
         {
             if (OperatingSystem.IsAndroid() && AndroidPlatformBridge.PromptTextHandler != null)
             {
+                if (_userBox != null)
+                {
+                    _userBox.Focused = false;
+                    _userBox.AlwaysFocused = false;
+                }
+                if (_passBox != null)
+                {
+                    _passBox.Focused = false;
+                    _passBox.AlwaysFocused = false;
+                }
+                AndroidPlatformBridge.SetSoftKeyboardVisible(false);
+
                 AndroidPlatformBridge.PromptTextHandler(title, initial, isPassword, val =>
                 {
-                    AddScheduledUpdate(() => onUpdated?.Invoke(val ?? string.Empty));
+                    if (val == null)
+                        return;
+                    AddScheduledUpdate(() => onUpdated?.Invoke(val));
                 });
             }
         }
 
-        private void StartCredentialsLogin()
+        private Task<bool> HandleDeviceConfirmationAsync(long attempt, CancellationToken ct)
+        {
+            if (_forceCodeMode)
+            {
+                AddScheduledUpdate(() =>
+                {
+                    if (attempt == _authAttemptEpoch)
+                        SetStatus("Cambiando a código Steam Guard de 5 letras...", ColorHelper.HexToColor("#FBBF24"));
+                });
+                return Task.FromResult(false);
+            }
+
+            if (OperatingSystem.IsAndroid() && AndroidPlatformBridge.ChoiceDialogHandler != null)
+            {
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var reg = ct.Register(() => tcs.TrySetResult(false));
+                tcs.Task.ContinueWith(_ => reg.Dispose(), TaskScheduler.Default);
+
+                AddScheduledUpdate(() =>
+                {
+                    if (attempt != _authAttemptEpoch)
+                    {
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+
+                    _useCodeFallbackBtn.Visible = true;
+                    SetStatus("Steam pidió confirmar en app móvil. Puedes usar código 2FA (5 letras) si no llega el aviso.", ColorHelper.HexToColor("#FBBF24"));
+                    AndroidPlatformBridge.ChoiceDialogHandler(
+                        "Confirmación Steam Guard",
+                        "Si no te llega la notificación a tu app de Steam, elige 'Código 2FA (5 letras)' para escribir el código de tu Steam Guard.",
+                        "Código 2FA (5 letras)",
+                        "Abrir App Steam",
+                        "Esperar notificación",
+                        choice =>
+                        {
+                            if (choice == 0)
+                            {
+                                _forceCodeMode = true;
+                                AddScheduledUpdate(() => _useCodeFallbackBtn.Visible = false);
+                                tcs.TrySetResult(false);
+                            }
+                            else if (choice == 1)
+                            {
+                                BrowserHelper.OpenURL("steam://openapp", true);
+                                tcs.TrySetResult(true);
+                            }
+                            else
+                            {
+                                tcs.TrySetResult(true);
+                            }
+                        });
+                });
+
+                return tcs.Task;
+            }
+
+            AddScheduledUpdate(() =>
+            {
+                if (attempt == _authAttemptEpoch)
+                {
+                    _useCodeFallbackBtn.Visible = true;
+                    SetStatus("Confirma en Steam Mobile App o pulsa 'USAR CÓDIGO 2FA (5 LETRAS)'.", ColorHelper.HexToColor("#FBBF24"));
+                }
+            });
+            return Task.FromResult(true);
+        }
+
+        private void StartCredentialsLogin(bool forceCodeMode = false)
         {
             var user = string.IsNullOrWhiteSpace(_usernameValue) ? _userBox.RawText : _usernameValue;
             var pass = string.IsNullOrEmpty(_passwordValue) ? _passBox.RawText : _passwordValue;
@@ -5507,19 +6333,17 @@ namespace Quaver.Shared.Screens.Workshop
                 return;
             }
 
-            ResetCts();
+            var attempt = ResetCts();
             var ct = _cts.Token;
-            SetStatus("Conectando con Steam...", ColorHelper.HexToColor("#93C5FD"));
+            _forceCodeMode = forceCodeMode;
+            _useCodeFallbackBtn.Visible = false;
+            SetStatus(forceCodeMode ? "Conectando para introducir código Steam Guard..." : "Conectando con Steam...", ColorHelper.HexToColor("#93C5FD"));
             _loginBtn.IsClickable = false;
 
             var authenticator = new InteractiveSteamAuthenticator(
-                prevWrong => RequestGuardCodeAsync(prevWrong ? "Código Steam Guard incorrecto. Inténtalo de nuevo:" : "Introduce tu código de Steam Guard (App móvil):"),
+                prevWrong => RequestGuardCodeAsync(prevWrong ? "Código Steam Guard incorrecto. Inténtalo de nuevo:" : "Introduce tu código de Steam Guard (5 letras):"),
                 (email, prevWrong) => RequestGuardCodeAsync(prevWrong ? $"Código de email incorrecto ({email}):" : $"Código enviado al email {email}:"),
-                () =>
-                {
-                    AddScheduledUpdate(() => SetStatus("Confirma el inicio de sesión en tu Steam Mobile App...", ColorHelper.HexToColor("#FBBF24")));
-                    return Task.FromResult(true);
-                });
+                () => HandleDeviceConfirmationAsync(attempt, ct));
 
             Task.Run(async () =>
             {
@@ -5529,6 +6353,10 @@ namespace Quaver.Shared.Screens.Workshop
 
                 AddScheduledUpdate(() =>
                 {
+                    if (attempt != _authAttemptEpoch)
+                        return;
+
+                    _useCodeFallbackBtn.Visible = false;
                     _loginBtn.IsClickable = true;
                     SetStatus(msg, ok ? ColorHelper.HexToColor("#4ADE80") : ColorHelper.HexToColor("#F87171"));
                     if (ok)
@@ -5550,9 +6378,16 @@ namespace Quaver.Shared.Screens.Workshop
                 SetStatus(promptTitle, ColorHelper.HexToColor("#FBBF24"));
                 if (OperatingSystem.IsAndroid() && AndroidPlatformBridge.PromptTextHandler != null)
                 {
+                    AndroidPlatformBridge.SetSoftKeyboardVisible(false);
                     AndroidPlatformBridge.PromptTextHandler(promptTitle, string.Empty, false, code =>
                     {
-                        tcs.TrySetResult(code?.Trim() ?? string.Empty);
+                        if (code == null)
+                        {
+                            tcs.TrySetResult(string.Empty);
+                            AddScheduledUpdate(() => SetStatus("Código cancelado.", ColorHelper.HexToColor("#F87171")));
+                            return;
+                        }
+                        tcs.TrySetResult(code.Trim());
                     });
                 }
                 else
@@ -5569,8 +6404,9 @@ namespace Quaver.Shared.Screens.Workshop
 
         private void StartQrLogin()
         {
-            ResetCts();
+            var attempt = ResetCts();
             var ct = _cts.Token;
+            _useCodeFallbackBtn.Visible = false;
             _currentChallengeUrl = string.Empty;
             _qrUrlText.Text = "Generando enlace de sesión Steam...";
             SetStatus("Esperando aprobación en Steam Mobile App...", ColorHelper.HexToColor("#93C5FD"));
@@ -5581,6 +6417,8 @@ namespace Quaver.Shared.Screens.Workshop
                 {
                     AddScheduledUpdate(() =>
                     {
+                        if (attempt != _authAttemptEpoch)
+                            return;
                         _currentChallengeUrl = url ?? string.Empty;
                         _qrUrlText.Text = _currentChallengeUrl;
                     });
@@ -5588,6 +6426,8 @@ namespace Quaver.Shared.Screens.Workshop
 
                 AddScheduledUpdate(() =>
                 {
+                    if (attempt != _authAttemptEpoch)
+                        return;
                     SetStatus(msg, ok ? ColorHelper.HexToColor("#4ADE80") : ColorHelper.HexToColor("#F87171"));
                     if (ok)
                     {
@@ -5600,14 +6440,17 @@ namespace Quaver.Shared.Screens.Workshop
 
         private void StartAnonymous()
         {
-            ResetCts();
+            var attempt = ResetCts();
             var ct = _cts.Token;
+            _useCodeFallbackBtn.Visible = false;
             SetStatus("Conectando en modo anónimo...", ColorHelper.HexToColor("#93C5FD"));
             Task.Run(async () =>
             {
                 var ok = await SteamWorkshopService.Instance.SwitchToAnonymousAsync(ct).ConfigureAwait(false);
                 AddScheduledUpdate(() =>
                 {
+                    if (attempt != _authAttemptEpoch)
+                        return;
                     if (ok)
                     {
                         _onAuthenticated?.Invoke();
@@ -5627,11 +6470,13 @@ namespace Quaver.Shared.Screens.Workshop
             _statusText.Tint = color;
         }
 
-        private void ResetCts()
+        private long ResetCts()
         {
+            var attempt = Interlocked.Increment(ref _authAttemptEpoch);
             try { _cts?.Cancel(); } catch { }
             try { _cts?.Dispose(); } catch { }
             _cts = new CancellationTokenSource();
+            return attempt;
         }
 
         public void CloseDialog()
@@ -5777,6 +6622,7 @@ using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using MonoGame.Extended;
 using Quaver.Shared.Assets;
+using Quaver.Shared.Config;
 using Quaver.Shared.Database.Maps;
 using Quaver.Shared.Graphics;
 using Quaver.Shared.Graphics.Backgrounds;
@@ -5786,6 +6632,7 @@ using Quaver.Shared.Graphics.Menu.Border.Components;
 using Quaver.Shared.Graphics.Notifications;
 using Quaver.Shared.Helpers;
 using Quaver.Shared.Online.Workshop;
+using Quaver.Shared.Skinning;
 using Wobble;
 using Wobble.Assets;
 using Wobble.Graphics;
@@ -5926,6 +6773,8 @@ namespace Quaver.Shared.Screens.Workshop
         private ImageButton _openWebBtn;
         private ImageButton _deleteLocalBtn;
         private ImageButton _importMapsBtn;
+        private SpriteTextPlus _importMapsBtnLabel;
+        private ImageButton _importFileBtn;
 
         public SteamWorkshopScreenView(SteamWorkshopScreen screen) : base(screen)
         {
@@ -6215,9 +7064,23 @@ namespace Quaver.Shared.Screens.Workshop
                 Visible = false
             };
             _importMapsBtn.AddBorder(ColorHelper.HexToColor("#4ADE80"), 1);
-            new SpriteTextPlus(FontManager.GetWobbleFont(Fonts.InterSemiBold), "IMPORTAR MAPAS EN COLA", 16)
+            _importMapsBtnLabel = new SpriteTextPlus(FontManager.GetWobbleFont(Fonts.InterSemiBold), "IMPORTAR MAPAS", 16)
             {
                 Parent = _importMapsBtn,
+                Alignment = Alignment.MidCenter,
+                Tint = Color.White
+            };
+
+            _importFileBtn = new ImageButton(WobbleAssets.WhiteBox, (o, e) => PickAndImportLocalFile())
+            {
+                Size = new ScalableVector2(230, 36),
+                Tint = ColorHelper.HexToColor("#1D4ED8"),
+                Visible = OperatingSystem.IsAndroid() && AndroidPlatformBridge.PickAndCopyImportFileHandler != null
+            };
+            _importFileBtn.AddBorder(ColorHelper.HexToColor("#60A5FA"), 1);
+            new SpriteTextPlus(FontManager.GetWobbleFont(Fonts.InterSemiBold), "IMPORTAR .QP / .QS", 16)
+            {
+                Parent = _importFileBtn,
                 Alignment = Alignment.MidCenter,
                 Tint = Color.White
             };
@@ -6237,7 +7100,7 @@ namespace Quaver.Shared.Screens.Workshop
 
             new MenuBorder(MenuBorderType.Footer,
                 new List<Drawable> { backBtn, logoutBtn },
-                new List<Drawable> { _importMapsBtn })
+                new List<Drawable> { _importMapsBtn, _importFileBtn })
             {
                 Parent = Container,
                 Alignment = Alignment.BotLeft
@@ -6284,7 +7147,68 @@ namespace Quaver.Shared.Screens.Workshop
                 if (_authActionBtnLabel != null)
                     _authActionBtnLabel.Text = "INICIAR SESIÓN";
             }
-            _importMapsBtn.Visible = MapsetImporter.Queue.Count > 0;
+            UpdateImportQueueButton();
+        }
+
+        private void UpdateImportQueueButton()
+        {
+            var count = MapsetImporter.Queue.Count;
+            _importMapsBtn.Visible = count > 0;
+            if (_importMapsBtnLabel != null)
+                _importMapsBtnLabel.Text = count > 0 ? $"IMPORTAR MAPAS ({count})" : "IMPORTAR MAPAS";
+        }
+
+        private void PickAndImportLocalFile()
+        {
+            if (AndroidPlatformBridge.PickAndCopyImportFileHandler == null)
+                return;
+
+            AndroidPlatformBridge.PickAndCopyImportFileHandler(pickedPath =>
+            {
+                Container.AddScheduledUpdate(() =>
+                {
+                    if (string.IsNullOrWhiteSpace(pickedPath) || !File.Exists(pickedPath))
+                        return;
+
+                    if (pickedPath.EndsWith(".qs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (ConfigManager.UseSteamWorkshopSkin != null)
+                            ConfigManager.UseSteamWorkshopSkin.Value = false;
+                        SkinManager.Import(pickedPath);
+                        NotificationManager.Show(NotificationLevel.Success, $"Importando skin: {Path.GetFileName(pickedPath)}");
+                        return;
+                    }
+
+                    if (pickedPath.EndsWith(".qp", StringComparison.OrdinalIgnoreCase) ||
+                        pickedPath.EndsWith(".osz", StringComparison.OrdinalIgnoreCase) ||
+                        pickedPath.EndsWith(".sm", StringComparison.OrdinalIgnoreCase) ||
+                        pickedPath.EndsWith(".mc", StringComparison.OrdinalIgnoreCase) ||
+                        pickedPath.EndsWith(".mcz", StringComparison.OrdinalIgnoreCase) ||
+                        pickedPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                        pickedPath.EndsWith(".qpl", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ext = Path.GetExtension(pickedPath).ToLowerInvariant();
+                        var normalized = pickedPath;
+                        if (!pickedPath.EndsWith(ext, StringComparison.Ordinal))
+                        {
+                            normalized = Path.ChangeExtension(pickedPath, ext);
+                            try
+                            {
+                                if (File.Exists(normalized))
+                                    File.Delete(normalized);
+                                File.Move(pickedPath, normalized);
+                            }
+                            catch { normalized = pickedPath; }
+                        }
+                        MapsetImporter.ImportFile(normalized, true);
+                        UpdateImportQueueButton();
+                        NotificationManager.Show(NotificationLevel.Success, "Mapa añadido a la cola. Pulsa 'IMPORTAR MAPAS' para cargarlo.");
+                        return;
+                    }
+
+                    NotificationManager.Show(NotificationLevel.Warning, "Formato no compatible. Usa .qp, .osz, .zip o .qs.");
+                });
+            });
         }
 
         private void UpdateFilterHighlights()
@@ -6319,9 +7243,11 @@ namespace Quaver.Shared.Screens.Workshop
                     false,
                     val =>
                     {
+                        if (val == null)
+                            return;
                         Container.AddScheduledUpdate(() =>
                         {
-                            _searchQuery = val?.Trim() ?? string.Empty;
+                            _searchQuery = val.Trim();
                             _searchLabel.Text = string.IsNullOrEmpty(_searchQuery)
                                 ? "Buscar mapa, skin, plugin o pegar ID / URL..."
                                 : _searchQuery;
@@ -6557,7 +7483,7 @@ namespace Quaver.Shared.Screens.Workshop
                     {
                         NotificationManager.Show(NotificationLevel.Success, res.Message);
                         if (res.QueuedMaps)
-                            _importMapsBtn.Visible = MapsetImporter.Queue.Count > 0;
+                            UpdateImportQueueButton();
                         UpdateDetailPanel(target);
                         RefreshCurrentQuery();
                     }
