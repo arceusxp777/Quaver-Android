@@ -3877,7 +3877,7 @@ if v2_nav_cs.is_file():
                     return OnlineManager.Self?.OnlineUser?.Username ?? ConfigManager.Username.Value ?? "Player";
 #if ANDROID
                 if (global::Quaver.Shared.Online.SteamManager.IsAuthenticated)
-                    return $"Steam: {global::Quaver.Shared.Online.SteamManager.GetPersonaNameOrDefault()}";
+                    return "Steam: " + global::Quaver.Shared.Online.SteamManager.GetPersonaNameOrDefault();
 #endif
                 return "Login";
             }""",
