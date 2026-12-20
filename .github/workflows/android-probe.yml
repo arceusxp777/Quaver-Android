@@ -4297,7 +4297,7 @@ jobs:
 
                       AndroidDiagnostics.Trace("01.OnCreate dataDir=" + dataDir);
 
-                      foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype", "openal32" })
+                      foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype" })
                       {
                           try
                           {
