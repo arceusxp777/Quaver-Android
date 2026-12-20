@@ -4256,7 +4256,7 @@ jobs:
             <uses-permission android:name="android.permission.WAKE_LOCK" />
             <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
             <uses-feature android:glEsVersion="0x00020000" android:required="true" />
-            <application android:label="Quaver" android:icon="@drawable/icon" android:allowBackup="false" android:hardwareAccelerated="true" android:extractNativeLibs="true"></application>
+            <application android:label="Quaver" android:icon="@drawable/icon" android:allowBackup="false" android:hardwareAccelerated="true" android:extractNativeLibs="false"></application>
           </manifest>
           XMLEOF
           cat > android-head/MainActivity.cs <<'CSEOF'
