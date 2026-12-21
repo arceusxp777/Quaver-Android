@@ -29,6 +29,7 @@ jobs:
         run: |
           set +e
           cd Quaver
+          find . -name "NotoSansCJK-VF.ttf.ttc" -delete
           dotnet build android-head/QuaverAndroid.csproj -c Release -p:AndroidLinkMode=None 2>&1 | tee head-build.log 
           echo "BUILD_EXIT_CODE=${PIPESTATUS[0]}" | tee -a ../build.log
       - name: Tests de Quaver.API (net6.0 -> roll-forward al runtime disponible)
