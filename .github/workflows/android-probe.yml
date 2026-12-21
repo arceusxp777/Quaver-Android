@@ -4528,10 +4528,15 @@ jobs:
           dotnet build android-head/QuaverAndroid.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True 2>&1 | tee head-deps.log
       - name: Build APK del juego (Release, arm64) y verificacion de binarios nativos
         run: |
+          set +e
           mkdir -p head-out
           echo "Compilando QuaverAndroid.csproj (arm64)..."
-          python3 scripts/fix_warnings.py .
-          dotnet build android-head/QuaverAndroid.csproj -c Release -p:AndroidLinkMode=None 2>&1 | tee head-build.log
+          if [ -f scripts/fix_warnings.py ]; then
+            python3 scripts/fix_warnings.py . 2>&1 | tee head-build.log
+          else
+            echo "AVISO: scripts/fix_warnings.py no existe, se omite." | tee head-build.log
+          fi
+          dotnet build android-head/QuaverAndroid.csproj -c Release -p:RuntimeIdentifier=android-arm64 -p:AndroidLinkMode=None 2>&1 | tee -a head-build.log
           STATUS=${PIPESTATUS[0]}
           echo "BUILD_EXIT_CODE=$STATUS" | tee -a head-build.log
           APK=$(find android-head/bin -name '*-Signed.apk' | head -n1); [ -z "$APK" ] && APK=$(find android-head/bin -name '*.apk' | head -n1)
