@@ -4235,7 +4235,6 @@ jobs:
               <ProjectReference Include="../Quaver.Resources/Quaver.Resources.csproj" />
               <ProjectReference Include="../Wobble/Wobble.Resources/Wobble.Resources.csproj" />
             </ItemGroup>
-            <ItemGroup>
               <AndroidAsset Include="../Quaver.Shared/Content/**/*" Link="Assets/Content/%(RecursiveDir)%(Filename)%(Extension)" />
               <AndroidNativeLibrary Remove="native/**/*.so" />
               <AndroidNativeLibrary Remove="**/libsteam_api.so" />
@@ -4529,7 +4528,7 @@ jobs:
           mkdir -p head-out
           echo "Compilando QuaverAndroid.csproj (arm64)..."
           python3 scripts/fix_warnings.py .
-          dotnet build android-head/QuaverAndroid.csproj -c Debug 2>&1 | tee head-build.log
+          dotnet build android-head/QuaverAndroid.csproj -c Release -p:AndroidLinkMode=None 2>&1 | tee head-build.log
           STATUS=${PIPESTATUS[0]}
           echo "BUILD_EXIT_CODE=$STATUS" | tee -a head-build.log
           APK=$(find android-head/bin -name '*-Signed.apk' | head -n1); [ -z "$APK" ] && APK=$(find android-head/bin -name '*.apk' | head -n1)
