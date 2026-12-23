@@ -1,5 +1,5 @@
-# Workflow de compilacion y sondas Quaver Android v20 (anti-timeout + ARM32/ARM64 + baja RAM)
-name: android-probe-v20
+# Workflow de compilacion y sondas Quaver Android v21 (SteamKit2 3.4.0 + anti-timeout + ARM32/ARM64 + baja RAM)
+name: android-probe-v21
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ env:
     # PROVISIONAL (sonda de CI). Adapta Wobble/Quaver para MonoGame upstream y Android (ARM32 + ARM64, baja RAM).
     import re, sys, pathlib, struct, shutil
 
-    print("patch_upstream v20")
+    print("patch_upstream v21")
 
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     W = root / "Wobble" / "Wobble"
@@ -190,7 +190,7 @@ env:
             sys.exit("PATCH FALLIDO (--android): MonoGame.Extended 3.8.0 no encontrado")
         wc.write_text(t.replace(old, '<PackageReference Include="MonoGame.Extended" Version="3.8.0" ExcludeAssets="contentFiles" />'), encoding="utf-8")
 
-        # B. Paquetes Android nativos reales en Quaver.Shared.csproj
+        # B. Paquetes Android nativos reales en Quaver.Shared.csproj + SteamKit2 3.4.0 (net8.0 compatible)
         qs_proj = root / "Quaver.Shared" / "Quaver.Shared.csproj"
         t = qs_proj.read_text(encoding="utf-8-sig")
         pkg_replacements = [
@@ -207,14 +207,14 @@ env:
             ('<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.0.6" />',
              '<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.1.11" />'),
             ('<PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" IncludeAssets="all" />',
-             '<PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" ExcludeAssets="native;contentFiles" />'),
+             '<PackageReference Include="SteamKit2" Version="3.4.0" />\n    <PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" ExcludeAssets="native;contentFiles" />'),
         ]
         for a, b in pkg_replacements:
             if t.count(a) != 1:
                 sys.exit(f"PATCH FALLIDO (Quaver.Shared.csproj): no se encontro {a}")
             t = t.replace(a, b)
         qs_proj.write_text(t, encoding="utf-8")
-        print("android: Quaver.Shared.csproj actualizado")
+        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.4.0)")
 
         # C. Diagnostico persistente en C# 8 puro dentro de Wobble.Logging
         (W / "Logging" / "AndroidDiagnostics.cs").write_text('''using System;
@@ -1325,7 +1325,7 @@ env:
             ),
         )
 
-    print("PATCH COMPLETO v20 OK")
+    print("PATCH COMPLETO v21 OK")
 
 jobs:
   baseline:
@@ -1411,7 +1411,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '.github/workflows/android-probe.yml') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
       - name: Fijar SDK .NET 8
@@ -1420,7 +1420,7 @@ jobs:
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v20 (--android)
+      - name: Parche v21 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
@@ -1466,7 +1466,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '.github/workflows/android-probe.yml') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
       - name: Fijar SDK .NET 8
@@ -1697,7 +1697,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '.github/workflows/android-probe.yml') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
       - name: Fijar SDK .NET 8
@@ -1706,7 +1706,7 @@ jobs:
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v20 (--android)
+      - name: Parche v21 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
@@ -1739,7 +1739,7 @@ jobs:
 
           ls -lh android-head/native/arm64-v8a/ android-head/native/armeabi-v7a/
           file android-head/native/arm64-v8a/*.so android-head/native/armeabi-v7a/*.so
-      - name: Crear cabecera Android v20 (ARM32 + ARM64, JIT rapido, baja RAM)
+      - name: Crear cabecera Android v21 (ARM32 + ARM64, JIT rapido, baja RAM)
         run: |
           mkdir -p android-head/Resources/drawable android-head/Resources/mipmap-xxxhdpi
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
@@ -1764,7 +1764,6 @@ jobs:
               <AndroidPackageFormat>apk</AndroidPackageFormat>
               <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
               <Optimize>true</Optimize>
-              <!-- Evita que mono-aot-cross con AndroidLinkMode=None tarde 45+ min y agote el runner -->
               <RunAOTCompilation>false</RunAOTCompilation>
               <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
               <DebugType>none</DebugType>
