@@ -1,6 +1,5 @@
-
-# Workflow de compilacion y sondas Quaver Android v23 (arranque aislado sin env.txt + HUD previo 1.5s)
-name: android-probe-v23
+# Workflow de compilacion y sondas Quaver Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64 + baja RAM)
+name: android-probe-v24
 
 on:
   workflow_dispatch:
@@ -18,7 +17,7 @@ env:
     # PROVISIONAL (sonda de CI). Adapta Wobble/Quaver para MonoGame upstream y Android (ARM32 + ARM64, baja RAM).
     import re, sys, pathlib, struct, shutil
 
-    print("patch_upstream v23")
+    print("patch_upstream v24")
 
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     W = root / "Wobble" / "Wobble"
@@ -217,7 +216,7 @@ env:
         qs_proj.write_text(t, encoding="utf-8")
         print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.4.0)")
 
-        # C. Diagnostico persistente + eventos en vivo hacia HUD dentro de Wobble.Logging
+        # C. Diagnostico persistente + eventos en vivo dentro de Wobble.Logging
         (W / "Logging" / "AndroidDiagnostics.cs").write_text('''using System;
     using System.IO;
 
@@ -1328,7 +1327,7 @@ env:
             ),
         )
 
-    print("PATCH COMPLETO v23 OK")
+    print("PATCH COMPLETO v24 OK")
 
 jobs:
   baseline:
@@ -1423,7 +1422,7 @@ jobs:
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v23 (--android)
+      - name: Parche v24 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
@@ -1709,7 +1708,7 @@ jobs:
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v23 (--android)
+      - name: Parche v24 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
@@ -1742,7 +1741,7 @@ jobs:
 
           ls -lh android-head/native/arm64-v8a/ android-head/native/armeabi-v7a/
           file android-head/native/arm64-v8a/*.so android-head/native/armeabi-v7a/*.so
-      - name: Crear cabecera Android v23 (HUD previo 1.5s, sin env.txt, ARM32/ARM64)
+      - name: Crear cabecera Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64)
         run: |
           mkdir -p android-head/Resources/drawable android-head/Resources/mipmap-xxxhdpi
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
@@ -1762,17 +1761,16 @@ jobs:
               <RuntimeIdentifiers>android-arm64;android-arm</RuntimeIdentifiers>
               <AndroidPackageFormat>apk</AndroidPackageFormat>
               <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+              <PublishTrimmed>false</PublishTrimmed>
               <Optimize>true</Optimize>
               <RunAOTCompilation>false</RunAOTCompilation>
               <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
-              <DebugType>none</DebugType>
-              <DebugSymbols>false</DebugSymbols>
               <Nullable>disable</Nullable>
               <ImplicitUsings>disable</ImplicitUsings>
               <LangVersion>latest</LangVersion>
               <ServerGarbageCollection>false</ServerGarbageCollection>
               <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
-              <NoWarn>$(NoWarn);NU1902;NU1903;NU1701;CS8601;CS8618;CS8714;CS8765</NoWarn>
+              <NoWarn>$(NoWarn);NU1902;NU1903;NU1701;CA1416;CS8601;CS8618;CS8714;CS8765</NoWarn>
             </PropertyGroup>
             <ItemGroup>
               <PackageReference Include="MonoGame.Framework.Android" Version="3.8.1.303" />
@@ -1822,7 +1820,6 @@ jobs:
 
           cat > android-head/MainActivity.cs <<'CSEOF'
           using System;
-          using System.Collections.Generic;
           using System.IO;
           using System.Text;
           using System.Threading.Tasks;
@@ -1837,7 +1834,171 @@ jobs:
 
           namespace QuaverAndroid
           {
-              [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true, LaunchMode = LaunchMode.SingleInstance,
+              internal static class LogHelper
+              {
+                  public static string ReadTail(string path, int maxBytes = 16384)
+                  {
+                      using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                      {
+                          if (fs.Length > maxBytes)
+                              fs.Seek(-maxBytes, SeekOrigin.End);
+                          using (var sr = new StreamReader(fs))
+                              return sr.ReadToEnd();
+                      }
+                  }
+
+                  public static string CollectAllLogs(Context ctx)
+                  {
+                      var sb = new StringBuilder();
+                      var dataDir = ctx.FilesDir.AbsolutePath;
+                      sb.AppendLine("Quaver Android | Arch=" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + " | Android " + Build.VERSION.Release + " (API " + (int)Build.VERSION.SdkInt + ")");
+                      sb.AppendLine("Dispositivo: " + Build.Manufacturer + " " + Build.Model);
+                      sb.AppendLine();
+
+                      if (Build.VERSION.SdkInt >= BuildVersionCodes.R)
+                      {
+                          try
+                          {
+                              var am = (ActivityManager)ctx.GetSystemService(Context.ActivityService);
+                              var reasons = am?.GetHistoricalProcessExitReasons(ctx.PackageName, 0, 5);
+                              if (reasons != null && reasons.Count > 0)
+                              {
+                                  sb.AppendLine("=== ULTIMAS SALIDAS DEL PROCESO (Android OS) ===");
+                                  foreach (var r in reasons)
+                                      sb.AppendLine($"• Reason={r.Reason} Status={r.Status} Desc={r.Description}");
+                                  sb.AppendLine();
+                              }
+                          }
+                          catch (Exception ex)
+                          {
+                              sb.AppendLine("ExitReasons error: " + ex.Message);
+                          }
+                      }
+
+                      var crashFile = Path.Combine(dataDir, "informe-fallo.txt");
+                      if (File.Exists(crashFile))
+                      {
+                          sb.AppendLine("=== informe-fallo.txt ===");
+                          sb.AppendLine(ReadTail(crashFile));
+                          sb.AppendLine();
+                      }
+
+                      var logDir = Path.Combine(dataDir, "Logs");
+                      if (Directory.Exists(logDir))
+                      {
+                          foreach (var file in Directory.GetFiles(logDir, "*.log"))
+                          {
+                              try
+                              {
+                                  sb.AppendLine("=== " + Path.GetFileName(file) + " ===");
+                                  sb.AppendLine(ReadTail(file));
+                                  sb.AppendLine();
+                              }
+                              catch (Exception ex)
+                              {
+                                  sb.AppendLine("Error leyendo " + Path.GetFileName(file) + ": " + ex.Message);
+                              }
+                          }
+                      }
+                      else
+                      {
+                          sb.AppendLine("(Aun no existe carpeta Logs)");
+                      }
+
+                      return sb.ToString();
+                  }
+              }
+
+              // Actividad pura de Android (sin MonoGame) para garantizar interfaz y boton LOG
+              [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true,
+                  Theme = "@android:style/Theme.DeviceDefault.NoActionBar",
+                  ScreenOrientation = ScreenOrientation.SensorLandscape,
+                  ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.Density | ConfigChanges.UiMode)]
+              public class BootActivity : Activity
+              {
+                  private TextView _txtOutput;
+
+                  protected override void OnCreate(Bundle bundle)
+                  {
+                      base.OnCreate(bundle);
+
+                      var root = new LinearLayout(this) { Orientation = Orientation.Vertical };
+                      root.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#0F172A"));
+                      root.SetPadding(24, 24, 24, 24);
+
+                      var title = new TextView(this)
+                      {
+                          Text = "Quaver Android (" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + ")",
+                          TextSize = 18f
+                      };
+                      title.SetTextColor(global::Android.Graphics.Color.White);
+
+                      var buttons = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+
+                      var btnStart = new Button(this) { Text = "INICIAR QUAVER" };
+                      btnStart.Click += (s, e) =>
+                      {
+                          StartActivity(new Intent(this, typeof(MainActivity)));
+                      };
+
+                      var btnLog = new Button(this) { Text = "LOG" };
+                      btnLog.Click += (s, e) => RefreshLogs();
+
+                      var btnCopy = new Button(this) { Text = "COPIAR LOG" };
+                      btnCopy.Click += (s, e) =>
+                      {
+                          var text = LogHelper.CollectAllLogs(this);
+                          _txtOutput.Text = text;
+                          var cm = (ClipboardManager)GetSystemService(ClipboardService);
+                          cm.PrimaryClip = ClipData.NewPlainText("quaver-log", text);
+                          Toast.MakeText(this, "LOG copiado", ToastLength.Short).Show();
+                      };
+
+                      buttons.AddView(btnStart);
+                      buttons.AddView(btnLog);
+                      buttons.AddView(btnCopy);
+
+                      _txtOutput = new TextView(this)
+                      {
+                          Text = "Pulsa INICIAR QUAVER para abrir el juego, o LOG para ver que paso en el ultimo intento.",
+                          TextSize = 12f
+                      };
+                      _txtOutput.SetTextColor(global::Android.Graphics.Color.ParseColor("#A7F3D0"));
+                      _txtOutput.SetTextIsSelectable(true);
+
+                      var scroll = new ScrollView(this);
+                      scroll.AddView(_txtOutput);
+
+                      root.AddView(title);
+                      root.AddView(buttons);
+                      root.AddView(scroll, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MatchParent,
+                          ViewGroup.LayoutParams.MatchParent));
+
+                      SetContentView(root);
+                      RefreshLogs();
+                  }
+
+                  protected override void OnResume()
+                  {
+                      base.OnResume();
+                      RefreshLogs();
+                  }
+
+                  private void RefreshLogs()
+                  {
+                      try
+                      {
+                          _txtOutput.Text = LogHelper.CollectAllLogs(this);
+                      }
+                      catch (Exception ex)
+                      {
+                          _txtOutput.Text = "Error leyendo logs: " + ex;
+                      }
+                  }
+              }
+
+              [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = false, LaunchMode = LaunchMode.SingleInstance,
                   Theme = "@android:style/Theme.DeviceDefault.NoActionBar",
                   ScreenOrientation = ScreenOrientation.SensorLandscape,
                   ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Navigation | ConfigChanges.Density | ConfigChanges.UiMode)]
@@ -1846,228 +2007,169 @@ jobs:
                   private string _crashFile;
                   private Quaver.Shared.QuaverGame _game;
                   private FrameLayout _root;
-                  private LinearLayout _hudPanel;
-                  private ScrollView _hudScroll;
-                  private TextView _hudText;
-                  private readonly Queue<string> _hudLines = new Queue<string>();
-                  private readonly object _hudLock = new object();
-                  private bool _hudExpanded = true;
+                  private LinearLayout _logOverlay;
+                  private TextView _logBody;
 
                   protected override void OnCreate(Bundle bundle)
                   {
                       base.OnCreate(bundle);
                       Window?.AddFlags(WindowManagerFlags.KeepScreenOn | WindowManagerFlags.Fullscreen);
 
-                      // Dibuja el panel HUD ANTES de tocar cualquier clase del juego
-                      SetupLiveHud();
-
                       var dataDir = FilesDir.AbsolutePath;
+                      Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
                       _crashFile = Path.Combine(dataDir, "informe-fallo.txt");
+                      HookCrashHandlers();
 
-                      AppendHud("00. OnCreate OK | arch=" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + " | Android " + Build.VERSION.Release);
-                      Android.Util.Log.Info("QuaverAndroid", "00. OnCreate OK");
+                      _root = new FrameLayout(this);
 
-                      if (File.Exists(_crashFile))
+                      try
                       {
-                          AppendHud("=== FALLO PREVIO DETECTADO ===");
-                          AppendHud(File.ReadAllText(_crashFile));
+                          StartQuaver(dataDir + "/");
+                      }
+                      catch (Exception e)
+                      {
+                          WriteReport(e, "arranque");
+                          ShowLogPanel(true);
                           return;
                       }
 
-                      AppendHud("Iniciando juego en 1.5s...");
-                      new Handler(Looper.MainLooper).PostDelayed(() => RunBootStage1(dataDir), 1500);
+                      AddTempLogButton();
                   }
 
-                  private void SetupLiveHud()
+                  private void StartQuaver(string workDir)
                   {
-                      _root = new FrameLayout(this);
-                      _root.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#0F172A"));
-
-                      _hudPanel = new LinearLayout(this) { Orientation = Orientation.Vertical };
-                      _hudPanel.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#D90F172A"));
-                      _hudPanel.SetPadding(24, 18, 24, 18);
-
-                      var bar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-
-                      var btnCopy = new Button(this) { Text = "Copiar" };
-                      btnCopy.Click += (s, e) =>
+                      foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype" })
                       {
-                          var cm = (ClipboardManager)GetSystemService(ClipboardService);
-                          cm.PrimaryClip = ClipData.NewPlainText("quaver-log", _hudText.Text + "\n\n" + BuildLogText());
-                          Toast.MakeText(this, "Log copiado", ToastLength.Short).Show();
-                      };
+                          try
+                          {
+                              global::Java.Lang.JavaSystem.LoadLibrary(lib);
+                              AndroidDiagnostics.Trace("LoadLibrary OK: " + lib);
+                          }
+                          catch (Exception ex)
+                          {
+                              AndroidDiagnostics.Trace("LoadLibrary WARN " + lib + ": " + ex.Message);
+                          }
+                      }
 
-                      var btnToggle = new Button(this) { Text = "Ocultar log" };
-                      btnToggle.Click += (s, e) =>
+                      foreach (var asm in new[] { "Quaver.Resources", "Wobble.Resources" })
                       {
-                          _hudExpanded = !_hudExpanded;
-                          _hudScroll.Visibility = _hudExpanded ? ViewStates.Visible : ViewStates.Gone;
-                          btnToggle.Text = _hudExpanded ? "Ocultar log" : "Ver log";
-                      };
+                          try
+                          {
+                              System.Reflection.Assembly.Load(asm);
+                              AndroidDiagnostics.Trace("Assembly.Load OK: " + asm);
+                          }
+                          catch (Exception ex)
+                          {
+                              AndroidDiagnostics.Trace("Assembly.Load WARN " + asm + ": " + ex.Message);
+                          }
+                      }
 
-                      var btnClearCrash = new Button(this) { Text = "Limpiar fallo" };
-                      btnClearCrash.Click += (s, e) =>
+                      foreach (var dir in new[] { "Songs", "Skins", "Screenshots", "Replays", "Backup", "Logs" })
                       {
-                          try { if (File.Exists(_crashFile)) File.Delete(_crashFile); } catch { }
-                          Toast.MakeText(this, "Limpio, reinicia la app", ToastLength.Short).Show();
-                      };
+                          try { Directory.CreateDirectory(Path.Combine(workDir, dir)); } catch { }
+                      }
 
-                      bar.AddView(btnCopy);
-                      bar.AddView(btnToggle);
-                      bar.AddView(btnClearCrash);
+                      Wobble.WobbleGame.WorkingDirectory = workDir;
+                      Directory.SetCurrentDirectory(workDir);
 
-                      _hudText = new TextView(this)
+                      AndroidDiagnostics.Trace("02.Batteries_V2.Init");
+                      SQLitePCL.Batteries_V2.Init();
+
+                      AndroidDiagnostics.Trace("03.ConfigManager.Initialize");
+                      Wobble.Logging.Logger.Initialize();
+                      Quaver.Shared.Config.ConfigManager.Initialize();
+                      Quaver.Shared.Config.StructuredConfigManager.Initialize();
+
+                      System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+                      System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+                      System.Threading.Thread.CurrentThread.CurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
+
+                      AndroidDiagnostics.Trace("04.new QuaverGame");
+                      _game = new Quaver.Shared.QuaverGame();
+                      var view = (View)_game.Services.GetService(typeof(View));
+                      AndroidDiagnostics.Trace("05.AddGameView=" + (view != null));
+                      if (view != null)
                       {
-                          Text = "Iniciando Quaver Android...",
-                          TextSize = 13f
-                      };
-                      _hudText.SetTextColor(global::Android.Graphics.Color.ParseColor("#A7F3D0"));
-                      _hudText.SetTextIsSelectable(true);
-
-                      _hudScroll = new ScrollView(this);
-                      _hudScroll.AddView(_hudText);
-
-                      _hudPanel.AddView(bar);
-                      _hudPanel.AddView(_hudScroll, new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MatchParent,
-                          ViewGroup.LayoutParams.MatchParent));
-
-                      _root.AddView(_hudPanel, new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MatchParent,
-                          ViewGroup.LayoutParams.MatchParent));
-
+                          _root.AddView(view, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MatchParent,
+                              ViewGroup.LayoutParams.MatchParent));
+                      }
                       SetContentView(_root);
+
+                      AndroidDiagnostics.Trace("06.game.Run()");
+                      _game.Run();
                   }
 
-                  private void AppendHud(string line)
+                  private void AddTempLogButton()
                   {
-                      try
+                      var btnLog = new Button(this)
                       {
-                          Android.Util.Log.Info("QuaverAndroid", line);
-                          string snapshot;
-                          lock (_hudLock)
-                          {
-                              _hudLines.Enqueue(line);
-                              while (_hudLines.Count > 80)
-                                  _hudLines.Dequeue();
-                              snapshot = string.Join("\n", _hudLines);
-                          }
+                          Text = "LOG",
+                          Alpha = 0.85f
+                      };
+                      btnLog.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#DC2626"));
+                      btnLog.SetTextColor(global::Android.Graphics.Color.White);
+                      btnLog.Elevation = 50f;
+                      btnLog.Click += (s, e) => ShowLogPanel(true);
 
-                          RunOnUiThread(() =>
-                          {
-                              if (_hudText != null)
-                              {
-                                  _hudText.Text = snapshot;
-                                  _hudScroll?.Post(() => _hudScroll?.FullScroll(FocusSearchDirection.Down));
-                              }
-                          });
-                      }
-                      catch
+                      var lp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WrapContent,
+                          ViewGroup.LayoutParams.WrapContent)
                       {
-                      }
+                          Gravity = GravityFlags.Top | GravityFlags.End,
+                          TopMargin = 20,
+                          RightMargin = 20
+                      };
+                      _root.AddView(btnLog, lp);
+                      btnLog.BringToFront();
                   }
 
-                  private void RunBootStage1(string dataDir)
+                  private void ShowLogPanel(bool visible)
                   {
-                      try
+                      if (_logOverlay == null)
                       {
-                          Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
-                          HookCrashHandlers();
+                          _logOverlay = new LinearLayout(this) { Orientation = Orientation.Vertical };
+                          _logOverlay.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#E60F172A"));
+                          _logOverlay.SetPadding(24, 24, 24, 24);
+                          _logOverlay.Elevation = 60f;
 
-                          AppendHud("01. Cargando librerias nativas...");
-                          foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype" })
+                          var bar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+                          var btnCopy = new Button(this) { Text = "COPIAR LOG" };
+                          btnCopy.Click += (s, e) =>
                           {
-                              try
-                              {
-                                  global::Java.Lang.JavaSystem.LoadLibrary(lib);
-                                  AppendHud("  LoadLibrary OK: " + lib);
-                              }
-                              catch (Exception ex)
-                              {
-                                  AppendHud("  LoadLibrary WARN " + lib + ": " + ex.Message);
-                              }
-                          }
+                              var cm = (ClipboardManager)GetSystemService(ClipboardService);
+                              cm.PrimaryClip = ClipData.NewPlainText("quaver-log", _logBody.Text);
+                              Toast.MakeText(this, "LOG copiado", ToastLength.Short).Show();
+                          };
 
-                          foreach (var asm in new[] { "Quaver.Resources", "Wobble.Resources" })
-                          {
-                              try
-                              {
-                                  System.Reflection.Assembly.Load(asm);
-                                  AppendHud("  Assembly.Load OK: " + asm);
-                              }
-                              catch (Exception ex)
-                              {
-                                  AppendHud("  Assembly.Load WARN " + asm + ": " + ex.Message);
-                              }
-                          }
+                          var btnHide = new Button(this) { Text = "CERRAR" };
+                          btnHide.Click += (s, e) => _logOverlay.Visibility = ViewStates.Gone;
 
-                          foreach (var dir in new[] { "Songs", "Skins", "Screenshots", "Replays", "Backup", "Logs" })
-                          {
-                              try { Directory.CreateDirectory(Path.Combine(dataDir, dir)); } catch { }
-                          }
+                          bar.AddView(btnCopy);
+                          bar.AddView(btnHide);
 
-                          new Handler(Looper.MainLooper).PostDelayed(() => RunBootStage2(dataDir + "/"), 200);
+                          _logBody = new TextView(this) { TextSize = 11f };
+                          _logBody.SetTextColor(global::Android.Graphics.Color.ParseColor("#A7F3D0"));
+                          _logBody.SetTextIsSelectable(true);
+
+                          var scroll = new ScrollView(this);
+                          scroll.AddView(_logBody);
+
+                          _logOverlay.AddView(bar);
+                          _logOverlay.AddView(scroll, new LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MatchParent,
+                              ViewGroup.LayoutParams.MatchParent));
+
+                          _root.AddView(_logOverlay, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MatchParent,
+                              ViewGroup.LayoutParams.MatchParent));
+                          if (_root.ChildCount == 1)
+                              SetContentView(_root);
                       }
-                      catch (Exception ex)
-                      {
-                          AppendHud("ERROR ETAPA 1: " + ex);
-                          WriteReport(ex, "etapa1");
-                      }
-                  }
 
-                  private void RunBootStage2(string workDir)
-                  {
-                      try
-                      {
-                          Wobble.WobbleGame.WorkingDirectory = workDir;
-                          Directory.SetCurrentDirectory(workDir);
-
-                          AppendHud("02. SQLitePCL.Batteries_V2.Init()...");
-                          SQLitePCL.Batteries_V2.Init();
-
-                          AppendHud("03. Logger + ConfigManager.Initialize()...");
-                          Wobble.Logging.Logger.Initialize();
-                          Quaver.Shared.Config.ConfigManager.Initialize();
-                          Quaver.Shared.Config.StructuredConfigManager.Initialize();
-
-                          System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
-                          System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
-                          System.Threading.Thread.CurrentThread.CurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
-
-                          new Handler(Looper.MainLooper).PostDelayed(RunBootStage3, 200);
-                      }
-                      catch (Exception ex)
-                      {
-                          AppendHud("ERROR ETAPA 2: " + ex);
-                          WriteReport(ex, "etapa2");
-                      }
-                  }
-
-                  private void RunBootStage3()
-                  {
-                      try
-                      {
-                          AppendHud("04. new QuaverGame()...");
-                          _game = new Quaver.Shared.QuaverGame();
-
-                          var view = (View)_game.Services.GetService(typeof(View));
-                          AppendHud("05. GameView obtenido=" + (view != null));
-                          if (view != null)
-                          {
-                              _root.AddView(view, 0, new FrameLayout.LayoutParams(
-                                  ViewGroup.LayoutParams.MatchParent,
-                                  ViewGroup.LayoutParams.MatchParent));
-                          }
-
-                          AppendHud("06. _game.Run()...");
-                          _game.Run();
-                          AppendHud("07. _game.Run() devuelto al looper UI.");
-                      }
-                      catch (Exception ex)
-                      {
-                          AppendHud("ERROR ETAPA 3: " + ex);
-                          WriteReport(ex, "etapa3");
-                      }
+                      _logBody.Text = LogHelper.CollectAllLogs(this);
+                      _logOverlay.Visibility = visible ? ViewStates.Visible : ViewStates.Gone;
+                      _logOverlay.BringToFront();
                   }
 
                   public override void OnTrimMemory(TrimMemory level)
@@ -2079,41 +2181,19 @@ jobs:
                       }
                   }
 
-                  public override bool DispatchKeyEvent(KeyEvent e)
-                  {
-                      if (e != null && e.KeyCode == Keycode.VolumeDown && e.Action == KeyEventActions.Down)
-                      {
-                          _hudExpanded = !_hudExpanded;
-                          _hudScroll.Visibility = _hudExpanded ? ViewStates.Visible : ViewStates.Gone;
-                          return true;
-                      }
-                      return base.DispatchKeyEvent(e);
-                  }
-
                   private void HookCrashHandlers()
                   {
-                      AndroidDiagnostics.OnTrace += line => AppendHud(line);
-                      AppDomain.CurrentDomain.UnhandledException += (s, e) =>
-                      {
-                          var ex = e.ExceptionObject as Exception;
-                          AppendHud("UNHANDLED: " + ex);
-                          WriteReport(ex, "AppDomain");
-                      };
-                      Android.Runtime.AndroidEnvironment.UnhandledExceptionRaiser += (s, e) =>
-                      {
-                          AppendHud("ANDROID UNHANDLED: " + e.Exception);
-                          WriteReport(e.Exception, "Android");
-                      };
+                      AppDomain.CurrentDomain.UnhandledException += (s, e) => WriteReport(e.ExceptionObject as Exception, "AppDomain");
+                      Android.Runtime.AndroidEnvironment.UnhandledExceptionRaiser += (s, e) => WriteReport(e.Exception, "Android");
                       TaskScheduler.UnobservedTaskException += (s, e) =>
                       {
-                          AppendHud("TASK UNOBSERVED: " + e.Exception);
                           WriteReport(e.Exception, "UnobservedTask");
                           e.SetObserved();
                       };
                       AndroidDiagnostics.OnFatal += msg =>
                       {
-                          AppendHud("FATAL: " + msg);
                           WriteTextReport("TaskHandler/Fatal", msg);
+                          try { RunOnUiThread(() => ShowLogPanel(true)); } catch { }
                       };
                   }
 
@@ -2122,15 +2202,13 @@ jobs:
                       try
                       {
                           var sb = new StringBuilder();
-                          sb.AppendLine("Quaver Android (comunitario) - informe de fallo");
+                          sb.AppendLine("Quaver Android - informe de fallo");
                           sb.AppendLine("Origen: " + origin);
                           sb.AppendLine("Hora UTC: " + DateTime.UtcNow.ToString("u"));
                           sb.AppendLine("Arquitectura: " + (IntPtr.Size == 4 ? "ARM32" : "ARM64"));
-                          sb.AppendLine("Dispositivo: " + Build.Manufacturer + " " + Build.Model + " / Android " + Build.VERSION.Release + " (API " + (int)Build.VERSION.SdkInt + ")");
                           sb.AppendLine();
                           sb.AppendLine(body);
                           File.WriteAllText(_crashFile, sb.ToString());
-                          Android.Util.Log.Error("QuaverAndroid", sb.ToString());
                       }
                       catch
                       {
@@ -2139,51 +2217,6 @@ jobs:
 
                   private void WriteReport(Exception ex, string origin) =>
                       WriteTextReport(origin, ex != null ? ex.ToString() : "(sin excepcion)");
-
-                  private static string ReadTail(string path, int maxBytes = 16384)
-                  {
-                      using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                      {
-                          if (fs.Length > maxBytes)
-                              fs.Seek(-maxBytes, SeekOrigin.End);
-                          using (var sr = new StreamReader(fs))
-                              return sr.ReadToEnd();
-                      }
-                  }
-
-                  private string BuildLogText()
-                  {
-                      var sb = new StringBuilder();
-                      sb.AppendLine("Registro de Quaver Android (boot-trace + Logs)");
-
-                      var dir = Path.Combine(FilesDir.AbsolutePath, "Logs");
-                      if (!Directory.Exists(dir))
-                      {
-                          sb.AppendLine("(no existe la carpeta de registros: " + dir + ")");
-                          return sb.ToString();
-                      }
-
-                      foreach (var file in Directory.GetFiles(dir, "*.log"))
-                      {
-                          string[] lines;
-                          try
-                          {
-                              lines = ReadTail(file).Split(new[] { Convert.ToChar(10) });
-                          }
-                          catch (Exception e)
-                          {
-                              sb.AppendLine("No se pudo leer " + file + ": " + e.Message);
-                              continue;
-                          }
-
-                          sb.AppendLine();
-                          sb.AppendLine("=== " + Path.GetFileName(file) + " (ultimas " + lines.Length + " lineas) ===");
-                          for (var i = Math.Max(0, lines.Length - 120); i < lines.Length; i++)
-                              sb.AppendLine(lines[i].TrimEnd(Convert.ToChar(13)));
-                      }
-
-                      return sb.ToString();
-                  }
               }
           }
           CSEOF
