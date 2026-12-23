@@ -1,5 +1,5 @@
-# Workflow de compilacion y sondas Quaver Android v19 (deduplicado + ARM32/ARM64 + baja RAM)
-name: android-probe-v19
+# Workflow de compilacion y sondas Quaver Android v20 (anti-timeout + ARM32/ARM64 + baja RAM)
+name: android-probe-v20
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ env:
     # PROVISIONAL (sonda de CI). Adapta Wobble/Quaver para MonoGame upstream y Android (ARM32 + ARM64, baja RAM).
     import re, sys, pathlib, struct, shutil
 
-    print("patch_upstream v19")
+    print("patch_upstream v20")
 
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     W = root / "Wobble" / "Wobble"
@@ -741,10 +741,6 @@ env:
 
         # I. AssetLoader (C# 8): textura fallback 1x1 cacheada para evitar fugas de memoria GPU
         def patch_asset_loader(t):
-            t = t.replace(
-                "public static class AssetLoader",
-                "public static class AssetLoader",
-            )
             old_sig = "public static Texture2D LoadTexture2D(byte[] data)\n        {"
             new_sig = (
                 "private static Texture2D _fallbackPixel;\n\n"
@@ -1329,7 +1325,7 @@ env:
             ),
         )
 
-    print("PATCH COMPLETO v19 OK")
+    print("PATCH COMPLETO v20 OK")
 
 jobs:
   baseline:
@@ -1411,20 +1407,27 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
+      - name: Caché de paquetes NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Fijar SDK .NET 8
         run: |
           echo '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' > global.json
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v19 (--android)
+      - name: Parche v20 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
       - name: Workload android y paquete MonoGame para Android
         run: |
           set +e
-          dotnet workload install android 2>&1 | tee android-workload.log
+          dotnet workload install android < /dev/null 2>&1 | tee android-workload.log
           dotnet add Wobble/Wobble/Wobble.csproj package MonoGame.Framework.Android --version 3.8.1.303 2>&1 | tee -a android-workload.log
       - name: Build Wobble (net8.0-android)
         run: |
@@ -1459,6 +1462,13 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
+      - name: Caché de paquetes NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Fijar SDK .NET 8
         run: |
           echo '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' > global.json
@@ -1466,7 +1476,7 @@ jobs:
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
       - name: Workload android
-        run: dotnet workload install android 2>&1 | tail -n 5
+        run: dotnet workload install android < /dev/null 2>&1 | tail -n 5
       - name: Crear app de humo (PROVISIONAL)
         run: |
           mkdir -p android-smoke/Assets android-smoke/Resources/drawable android-smoke/Resources/mipmap-xxxhdpi
@@ -1641,7 +1651,7 @@ jobs:
       - name: Dependencias del SDK de Android
         run: |
           set +e
-          dotnet build android-smoke/QuaverAndroidSmoke.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True 2>&1 | tee smoke-deps.log
+          dotnet build android-smoke/QuaverAndroidSmoke.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True < /dev/null 2>&1 | tee smoke-deps.log
       - name: Build A (solo MonoGame)
         run: |
           set +e
@@ -1670,10 +1680,10 @@ jobs:
             smoke-b.log
             smoke-out/*.apk
 
-  # Hito 2 (real): APK Release multi-ABI (arm64-v8a + armeabi-v7a) optimizado para baja RAM
+  # Hito 2 (real): APK Release multi-ABI (arm64-v8a + armeabi-v7a) rapido (JIT) y baja RAM
   android-head:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -1683,19 +1693,26 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
+      - name: Caché de paquetes NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - name: Fijar SDK .NET 8
         run: |
           echo '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' > global.json
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v19 (--android)
+      - name: Parche v20 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
       - name: Workload android y paquete MonoGame para Android
         run: |
-          dotnet workload install android 2>&1 | tail -n 10
+          dotnet workload install android < /dev/null 2>&1 | tail -n 10
           dotnet add Wobble/Wobble/Wobble.csproj package MonoGame.Framework.Android --version 3.8.1.303 2>&1 | tail -n 5
       - name: BASS nativo arm64-v8a y armeabi-v7a (ARM32)
         run: |
@@ -1708,21 +1725,21 @@ jobs:
 
           if [ ! -s android-head/native/arm64-v8a/libbass.so ] || [ ! -s android-head/native/armeabi-v7a/libbass.so ]; then
             echo "Descargando libbass.so oficial (Un4seen arm64 + armeabi-v7a)..."
-            curl -fsSL -o /tmp/bass24-android.zip https://www.un4seen.com/files/bass24-android.zip
+            curl -fsSL --connect-timeout 15 --max-time 60 -o /tmp/bass24-android.zip https://www.un4seen.com/files/bass24-android.zip
             unzip -o -j /tmp/bass24-android.zip 'libs/arm64-v8a/libbass.so' -d android-head/native/arm64-v8a
             unzip -o -j /tmp/bass24-android.zip 'libs/armeabi-v7a/libbass.so' -d android-head/native/armeabi-v7a
           fi
 
           if [ ! -s android-head/native/arm64-v8a/libbass_fx.so ] || [ ! -s android-head/native/armeabi-v7a/libbass_fx.so ]; then
             echo "Descargando libbass_fx.so oficial (Un4seen arm64 + armeabi-v7a)..."
-            curl -fsSL -o /tmp/bass_fx24-android.zip https://www.un4seen.com/files/z/0/bass_fx24-android.zip
+            curl -fsSL --connect-timeout 15 --max-time 60 -o /tmp/bass_fx24-android.zip https://www.un4seen.com/files/z/0/bass_fx24-android.zip
             unzip -o -j /tmp/bass_fx24-android.zip 'libs/arm64-v8a/libbass_fx.so' -d android-head/native/arm64-v8a
             unzip -o -j /tmp/bass_fx24-android.zip 'libs/armeabi-v7a/libbass_fx.so' -d android-head/native/armeabi-v7a
           fi
 
           ls -lh android-head/native/arm64-v8a/ android-head/native/armeabi-v7a/
           file android-head/native/arm64-v8a/*.so android-head/native/armeabi-v7a/*.so
-      - name: Crear cabecera Android v19 (ARM32 + ARM64 + baja RAM)
+      - name: Crear cabecera Android v20 (ARM32 + ARM64, JIT rapido, baja RAM)
         run: |
           mkdir -p android-head/Resources/drawable android-head/Resources/mipmap-xxxhdpi
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
@@ -1746,6 +1763,12 @@ jobs:
               <RuntimeIdentifiers>android-arm64;android-arm</RuntimeIdentifiers>
               <AndroidPackageFormat>apk</AndroidPackageFormat>
               <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+              <Optimize>true</Optimize>
+              <!-- Evita que mono-aot-cross con AndroidLinkMode=None tarde 45+ min y agote el runner -->
+              <RunAOTCompilation>false</RunAOTCompilation>
+              <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
+              <DebugType>none</DebugType>
+              <DebugSymbols>false</DebugSymbols>
               <Nullable>disable</Nullable>
               <ImplicitUsings>disable</ImplicitUsings>
               <LangVersion>latest</LangVersion>
@@ -2069,18 +2092,20 @@ jobs:
       - name: Dependencias del SDK de Android
         run: |
           set +e
-          dotnet build android-head/QuaverAndroid.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True 2>&1 | tee head-deps.log
+          dotnet build android-head/QuaverAndroid.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True < /dev/null 2>&1 | tee head-deps.log
       - name: Build APK multi-ABI (Release arm64-v8a + armeabi-v7a) y verificacion de binarios
         run: |
           set +e
           mkdir -p head-out
-          echo "Compilando QuaverAndroid.csproj (arm64-v8a + armeabi-v7a)..."
+          echo "Restaurando dependencias..." | tee head-build.log
+          dotnet restore android-head/QuaverAndroid.csproj 2>&1 | tee -a head-build.log
           if [ -f scripts/fix_warnings.py ]; then
-            python3 scripts/fix_warnings.py . 2>&1 | tee head-build.log
+            python3 scripts/fix_warnings.py . 2>&1 | tee -a head-build.log
           else
-            echo "AVISO: scripts/fix_warnings.py no existe, se omite." | tee head-build.log
+            echo "AVISO: scripts/fix_warnings.py no existe, se omite." | tee -a head-build.log
           fi
-          dotnet build android-head/QuaverAndroid.csproj -c Release -m:2 -p:AndroidLinkMode=None 2>&1 | tee -a head-build.log
+          echo "Compilando QuaverAndroid.csproj (arm64-v8a + armeabi-v7a, JIT)..." | tee -a head-build.log
+          dotnet build android-head/QuaverAndroid.csproj -c Release --no-restore -m:2 -p:AndroidLinkMode=None '-clp:Summary;PerformanceSummary' 2>&1 | tee -a head-build.log
           STATUS=${PIPESTATUS[0]}
           echo "BUILD_EXIT_CODE=$STATUS" | tee -a head-build.log
           APK=$(find android-head/bin -name '*-Signed.apk' | head -n1); [ -z "$APK" ] && APK=$(find android-head/bin -name '*.apk' | head -n1)
