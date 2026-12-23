@@ -1,5 +1,6 @@
-# Workflow de compilacion y sondas Quaver Android v22 (HUD diagnostico en vivo + SteamKit2 3.4.0 + ARM32/ARM64 + baja RAM)
-name: android-probe-v22
+
+# Workflow de compilacion y sondas Quaver Android v23 (arranque aislado sin env.txt + HUD previo 1.5s)
+name: android-probe-v23
 
 on:
   workflow_dispatch:
@@ -17,7 +18,7 @@ env:
     # PROVISIONAL (sonda de CI). Adapta Wobble/Quaver para MonoGame upstream y Android (ARM32 + ARM64, baja RAM).
     import re, sys, pathlib, struct, shutil
 
-    print("patch_upstream v22")
+    print("patch_upstream v23")
 
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     W = root / "Wobble" / "Wobble"
@@ -1327,7 +1328,7 @@ env:
             ),
         )
 
-    print("PATCH COMPLETO v22 OK")
+    print("PATCH COMPLETO v23 OK")
 
 jobs:
   baseline:
@@ -1422,7 +1423,7 @@ jobs:
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v22 (--android)
+      - name: Parche v23 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
@@ -1708,7 +1709,7 @@ jobs:
           dotnet --version
       - name: Submodulos
         run: git -c submodule."Quaver.Server.Client".update=none submodule update --init --recursive
-      - name: Parche v22 (--android)
+      - name: Parche v23 (--android)
         run: |
           set -o pipefail
           python3 -c "$PATCH_PY" . --android 2>&1 | tee patch.log
@@ -1741,15 +1742,11 @@ jobs:
 
           ls -lh android-head/native/arm64-v8a/ android-head/native/armeabi-v7a/
           file android-head/native/arm64-v8a/*.so android-head/native/armeabi-v7a/*.so
-      - name: Crear cabecera Android v22 (HUD diagnostico en vivo + ARM32/ARM64 + baja RAM)
+      - name: Crear cabecera Android v23 (HUD previo 1.5s, sin env.txt, ARM32/ARM64)
         run: |
           mkdir -p android-head/Resources/drawable android-head/Resources/mipmap-xxxhdpi
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/mipmap-xxxhdpi/icon.png
-
-          cat > android-head/env.txt <<'ENVEOF'
-          MONO_GC_PARAMS=major=marksweep-conc,nursery-size=4m,soft-heap-limit=192m,evacuation-threshold=66
-          ENVEOF
 
           cat > android-head/QuaverAndroid.csproj <<'XMLEOF'
           <Project Sdk="Microsoft.NET.Sdk">
@@ -1778,7 +1775,6 @@ jobs:
               <NoWarn>$(NoWarn);NU1902;NU1903;NU1701;CS8601;CS8618;CS8714;CS8765</NoWarn>
             </PropertyGroup>
             <ItemGroup>
-              <AndroidEnvironment Include="env.txt" />
               <PackageReference Include="MonoGame.Framework.Android" Version="3.8.1.303" />
               <PackageReference Include="SkiaSharp" Version="3.119.0" />
               <PackageReference Include="SkiaSharp.NativeAssets.Android" Version="3.119.0" />
@@ -1842,8 +1838,9 @@ jobs:
           namespace QuaverAndroid
           {
               [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true, LaunchMode = LaunchMode.SingleInstance,
+                  Theme = "@android:style/Theme.DeviceDefault.NoActionBar",
                   ScreenOrientation = ScreenOrientation.SensorLandscape,
-                  ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Navigation)]
+                  ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Navigation | ConfigChanges.Density | ConfigChanges.UiMode)]
               public class MainActivity : AndroidGameActivity
               {
                   private string _crashFile;
@@ -1861,14 +1858,14 @@ jobs:
                       base.OnCreate(bundle);
                       Window?.AddFlags(WindowManagerFlags.KeepScreenOn | WindowManagerFlags.Fullscreen);
 
+                      // Dibuja el panel HUD ANTES de tocar cualquier clase del juego
+                      SetupLiveHud();
+
                       var dataDir = FilesDir.AbsolutePath;
-                      Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
                       _crashFile = Path.Combine(dataDir, "informe-fallo.txt");
 
-                      SetupLiveHud();
-                      HookCrashHandlers();
-
                       AppendHud("00. OnCreate OK | arch=" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + " | Android " + Build.VERSION.Release);
+                      Android.Util.Log.Info("QuaverAndroid", "00. OnCreate OK");
 
                       if (File.Exists(_crashFile))
                       {
@@ -1877,18 +1874,17 @@ jobs:
                           return;
                       }
 
-                      // Ejecuta el arranque por etapas para que el HUD se dibuje antes de cada paso
-                      var handler = new Handler(Looper.MainLooper);
-                      handler.PostDelayed(() => RunBootStage1(dataDir), 120);
+                      AppendHud("Iniciando juego en 1.5s...");
+                      new Handler(Looper.MainLooper).PostDelayed(() => RunBootStage1(dataDir), 1500);
                   }
 
                   private void SetupLiveHud()
                   {
                       _root = new FrameLayout(this);
-                      _root.SetBackgroundColor(global::Android.Graphics.Color.Black);
+                      _root.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#0F172A"));
 
                       _hudPanel = new LinearLayout(this) { Orientation = Orientation.Vertical };
-                      _hudPanel.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#CC0F172A"));
+                      _hudPanel.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#D90F172A"));
                       _hudPanel.SetPadding(24, 18, 24, 18);
 
                       var bar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
@@ -1923,7 +1919,7 @@ jobs:
                       _hudText = new TextView(this)
                       {
                           Text = "Iniciando Quaver Android...",
-                          TextSize = 11f
+                          TextSize = 13f
                       };
                       _hudText.SetTextColor(global::Android.Graphics.Color.ParseColor("#A7F3D0"));
                       _hudText.SetTextIsSelectable(true);
@@ -1947,6 +1943,7 @@ jobs:
                   {
                       try
                       {
+                          Android.Util.Log.Info("QuaverAndroid", line);
                           string snapshot;
                           lock (_hudLock)
                           {
@@ -1974,6 +1971,9 @@ jobs:
                   {
                       try
                       {
+                          Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
+                          HookCrashHandlers();
+
                           AppendHud("01. Cargando librerias nativas...");
                           foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype" })
                           {
@@ -2006,7 +2006,7 @@ jobs:
                               try { Directory.CreateDirectory(Path.Combine(dataDir, dir)); } catch { }
                           }
 
-                          new Handler(Looper.MainLooper).PostDelayed(() => RunBootStage2(dataDir + "/"), 80);
+                          new Handler(Looper.MainLooper).PostDelayed(() => RunBootStage2(dataDir + "/"), 200);
                       }
                       catch (Exception ex)
                       {
@@ -2034,7 +2034,7 @@ jobs:
                           System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
                           System.Threading.Thread.CurrentThread.CurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
 
-                          new Handler(Looper.MainLooper).PostDelayed(RunBootStage3, 80);
+                          new Handler(Looper.MainLooper).PostDelayed(RunBootStage3, 200);
                       }
                       catch (Exception ex)
                       {
