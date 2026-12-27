@@ -9,6 +9,7 @@ on:
     paths:
       - '.github/workflows/android-probe.yml'
       - 'scripts/fix_warnings.py'
+      - 'scripts/patch_upstream_v18.py'
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
@@ -205,15 +206,15 @@ env:
             ('<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.0.6" />',
              '<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.11" />'),
             ('<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.0.6" />',
-             '<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.1.11" />'),
-            ('<PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" IncludeAssets="all" />',
-             '<PackageReference Include="SteamKit2" Version="3.4.0" />\n    <PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" ExcludeAssets="native;contentFiles" />'),
+             ('<PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" IncludeAssets="all" />',
+             '<PackageReference Include="SteamKit2" Version="3.5.0" />\n    <PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" ExcludeAssets="native;contentFiles" />'),
         ]
         for a, b in pkg_replacements:
             if t.count(a) != 1:
                 sys.exit(f"PATCH FALLIDO (Quaver.Shared.csproj): no se encontro {a}")
             t = t.replace(a, b)
         qs_proj.write_text(t, encoding="utf-8")
+        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.5.0)")
         print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.4.0)")
 
         # C. Diagnostico persistente + eventos en vivo dentro de Wobble.Logging
@@ -767,17 +768,17 @@ env:
                 "            if (deviceBufferLength.HasValue)\n"
                 "                Bass.Configure(BassConfiguration.DeviceBufferLength, deviceBufferLength.Value);\n\n"
                 '            Logger.Debug($"BASS options: DevicePeriod = {Bass.GetConfig(BassConfiguration.DevicePeriod)}, DeviceBufferLength = {Bass.GetConfig(BassConfiguration.DeviceBufferLength)}", LogType.Runtime);'
-            )
             new_cfg = (
                 "            if (global::System.OperatingSystem.IsAndroid())\n"
                 "            {\n"
-                "                var p = devicePeriod.HasValue ? Math.Max(20, devicePeriod.Value) : 20;\n"
-                "                var b = deviceBufferLength.HasValue ? Math.Clamp(deviceBufferLength.Value, 100, 220) : 180;\n"
+                "                var p = devicePeriod.HasValue ? Math.Clamp(devicePeriod.Value, 5, 20) : 10;\n"
+                "                var b = deviceBufferLength.HasValue ? Math.Clamp(deviceBufferLength.Value, 30, 120) : 60;\n"
+                "                var pb = Math.Max(b + 20, 80);\n"
                 "                Bass.Configure(BassConfiguration.DevicePeriod, p);\n"
                 "                Bass.Configure(BassConfiguration.DeviceBufferLength, b);\n"
-                "                Bass.Configure(BassConfiguration.PlaybackBufferLength, 250);\n"
+                "                Bass.Configure(BassConfiguration.PlaybackBufferLength, pb);\n"
                 "                Bass.Configure(BassConfiguration.UpdateThreads, 1);\n"
-                "                global::Wobble.Logging.AndroidDiagnostics.Trace(\"BASS DeviceCount=\" + Bass.DeviceCount + \" period=\" + p + \" buf=\" + b);\n"
+                "                global::Wobble.Logging.AndroidDiagnostics.Trace(\"BASS DeviceCount=\" + Bass.DeviceCount + \" period=\" + p + \" buf=\" + b + \" playbackBuf=\" + pb);\n"
                 "            }\n"
                 "            else\n"
                 "            {\n"
@@ -787,6 +788,7 @@ env:
                 "                    Bass.Configure(BassConfiguration.DeviceBufferLength, deviceBufferLength.Value);\n"
                 "            }\n\n"
                 '            Logger.Debug($"BASS options: DevicePeriod = {Bass.GetConfig(BassConfiguration.DevicePeriod)}, DeviceBufferLength = {Bass.GetConfig(BassConfiguration.DeviceBufferLength)}", LogType.Runtime);'
+            )
             )
             if t.count(old_cfg) != 1:
                 sys.exit("PATCH FALLIDO (AudioManager.Config)")
@@ -853,9 +855,7 @@ env:
                 "                // With these settings there's still an offset on rates below 1, but it's not as bad (just like HT in osu!).\n"
                 "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoUseQuickAlgorithm, 1);\n"
                 "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
-                "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);"
-            )
-            new_fx = (
+                new_fx = (
                 "                var fxStream = BassFx.TempoCreate(Stream, BassFlags.FxFreeSource);\n"
                 "                if (fxStream == 0)\n"
                 "                {\n"
@@ -870,10 +870,12 @@ env:
                 "                        direct = Bass.CreateStream(OriginalByteArray, 0, OriginalByteArray.Length, BassFlags.Prescan);\n"
                 "                    else if (Type == AudioTrackLoadType.Uri && OriginalUri != null)\n"
                 "                        direct = Bass.CreateStream(OriginalUri.ToString(), 0, BassFlags.Prescan, null);\n"
-                "                    if (direct != 0)\n"
+                "                    Bass.StreamFree(orig);\n"
+                "                    Stream = direct;\n"
+                "                    if (direct == 0)\n"
                 "                    {\n"
-                "                        Bass.StreamFree(orig);\n"
-                "                        Stream = direct;\n"
+                "                        StreamLoaded = false;\n"
+                "                        global::Wobble.Logging.AndroidDiagnostics.Trace(\"Direct BASS fallback failed: \" + Bass.LastError);\n"
                 "                    }\n"
                 "                }\n"
                 "                else\n"
@@ -882,6 +884,8 @@ env:
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoUseQuickAlgorithm, 1);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);\n"
+                "                }"
+            )
                 "                }"
             )
             if t.count(old_fx) != 1:
@@ -1778,11 +1782,11 @@ jobs:
               <PackageReference Include="SkiaSharp.NativeAssets.Android" Version="3.119.0" />
               <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.11" />
               <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.11" />
-              <ProjectReference Include="../Quaver.Shared/Quaver.Shared.csproj" />
-              <ProjectReference Include="../Quaver.Resources/Quaver.Resources.csproj" />
-              <ProjectReference Include="../Wobble/Wobble.Resources/Wobble.Resources.csproj" />
+              <ItemGroup>
+              <AndroidAsset Include="../Quaver.Shared/Content/**/*" Link="Content/%(RecursiveDir)%(Filename)%(Extension)" />
+              <AndroidNativeLibrary Remove="native/**/*.so" />
+              <AndroidNativeLibrary Remove="**/libsteam_api.so" />
             </ItemGroup>
-            <ItemGroup>
               <AndroidAsset Include="../Quaver.Shared/Content/**/*" Link="Assets/Content/%(RecursiveDir)%(Filename)%(Extension)" />
               <AndroidNativeLibrary Remove="native/**/*.so" />
               <AndroidNativeLibrary Remove="**/libsteam_api.so" />
@@ -2222,48 +2226,55 @@ jobs:
           CSEOF
       - name: Dependencias del SDK de Android
         run: |
-          set +e
-          dotnet build android-head/QuaverAndroid.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True < /dev/null 2>&1 | tee head-deps.log
-      - name: Build APK multi-ABI (Release arm64-v8a + armeabi-v7a) y verificacion de binarios
-        run: |
-          set +e
+          set -euo pipefail
           mkdir -p head-out
-          echo "Restaurando dependencias..." | tee head-build.log
-          dotnet restore android-head/QuaverAndroid.csproj 2>&1 | tee -a head-build.log
+          : > head-build.log
           if [ -f scripts/fix_warnings.py ]; then
+            echo "Aplicando scripts/fix_warnings.py..." | tee -a head-build.log
             python3 scripts/fix_warnings.py . 2>&1 | tee -a head-build.log
           else
             echo "AVISO: scripts/fix_warnings.py no existe, se omite." | tee -a head-build.log
           fi
+          echo "Restaurando dependencias..." | tee -a head-build.log
+          dotnet restore android-head/QuaverAndroid.csproj 2>&1 | tee -a head-build.log
           echo "Compilando QuaverAndroid.csproj (arm64-v8a + armeabi-v7a, JIT)..." | tee -a head-build.log
+          set +e
           dotnet build android-head/QuaverAndroid.csproj -c Release --no-restore -m:2 -p:AndroidLinkMode=None '-clp:Summary;PerformanceSummary' 2>&1 | tee -a head-build.log
           STATUS=${PIPESTATUS[0]}
+          set -e
           echo "BUILD_EXIT_CODE=$STATUS" | tee -a head-build.log
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::FALLO dotnet build (codigo de salida $STATUS)"
+            grep -iE 'error [A-Z0-9]+:|FAILED' head-build.log | head -n 40 || true
+            tail -n 120 head-build.log
+            exit "$STATUS"
+          fi
           APK=$(find android-head/bin -name '*-Signed.apk' | head -n1); [ -z "$APK" ] && APK=$(find android-head/bin -name '*.apk' | head -n1)
           echo "APK elegido: $APK" | tee -a head-build.log
-          if [ -n "$APK" ] && [ -f "$APK" ]; then
-            cp "$APK" head-out/Quaver-android-dev.apk
-            echo "EXITO: APK generado ($(du -h head-out/Quaver-android-dev.apk | cut -f1))"
-            echo "=== CONTENIDO NATIVO EN EL APK ===" | tee -a head-build.log
-            unzip -l head-out/Quaver-android-dev.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a)/|assets/Content/' | tee -a head-build.log
-            for abi in arm64-v8a armeabi-v7a; do
-              for req in libbass.so libbass_fx.so libe_sqlite3.so libSkiaSharp.so libfreetype.so libopenal32.so; do
-                if ! unzip -l head-out/Quaver-android-dev.apk | grep -q "lib/$abi/$req"; then
-                  echo "::error::FALTA $req dentro de lib/$abi/ en el APK!" | tee -a head-build.log
-                  exit 1
-                fi
-              done
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::NO SE ENCONTRO EL APK TRAS UN BUILD EXITOSO"
+            exit 1
+          fi
+          cp "$APK" head-out/Quaver-android-dev.apk
+          echo "EXITO: APK generado ($(du -h head-out/Quaver-android-dev.apk | cut -f1))"
+          echo "=== CONTENIDO NATIVO EN EL APK ===" | tee -a head-build.log
+          unzip -l head-out/Quaver-android-dev.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a)/|assets/Content/' | tee -a head-build.log
+          for abi in arm64-v8a armeabi-v7a; do
+            for req in libbass.so libbass_fx.so libe_sqlite3.so libSkiaSharp.so libfreetype.so libopenal32.so; do
+              if ! unzip -l head-out/Quaver-android-dev.apk | grep -q "lib/$abi/$req"; then
+                echo "::error::FALTA $req dentro de lib/$abi/ en el APK!" | tee -a head-build.log
+                exit 1
+              fi
             done
-            if unzip -l head-out/Quaver-android-dev.apk | grep -q "libsteam_api.so"; then
-              echo "::warning::libsteam_api.so de escritorio quedo incluido en el APK" | tee -a head-build.log
-            fi
-            for wcode in XA4301 CA1416 NU1903 MSB3568 CS0642 CS0162 CS0659 CS0108 CS0114 CS8625 CS8765 CS1634; do
-              WCNT=$(grep -c "$wcode" head-build.log || true)
-              echo "RESUMEN $wcode: $WCNT" | tee -a head-build.log
-            done
-            echo "TODAS LAS LIBRERIAS NATIVAS (ARM64 + ARM32) VERIFICADAS EN EL APK." | tee -a head-build.log
-          else
-            echo "::error::NO SE PUDO GENERAR EL APK DE QUAVER (codigo de salida $STATUS)"
+          done
+          if unzip -l head-out/Quaver-android-dev.apk | grep -q "libsteam_api.so"; then
+            echo "::warning::libsteam_api.so de escritorio quedo incluido en el APK" | tee -a head-build.log
+          fi
+          for wcode in XA4301 CA1416 NU1903 MSB3568 CS0642 CS0162 CS0659 CS0108 CS0114 CS8625 CS8765 CS1634; do
+            WCNT=$(grep -c "$wcode" head-build.log || true)
+            echo "RESUMEN $wcode: $WCNT" | tee -a head-build.log
+          done
+          echo "TODAS LAS LIBRERIAS NATIVAS (ARM64 + ARM32) VERIFICADAS EN EL APK." | tee -a head-build.log
             grep -iE 'error [A-Z0-9]+:|FAILED' head-build.log | head -n 40 || true
             tail -n 120 head-build.log
             exit 1
