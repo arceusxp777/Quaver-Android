@@ -849,8 +849,7 @@ env:
 
         # K. AudioTrack (C# 8): fallback sin BassFx si TempoCreate falla y proteccion Stream == 0
         def patch_audio_track(t):
-            old_fx = (
-               old_fx = (
+           old_fx = (
                 "                Stream = BassFx.TempoCreate(Stream, BassFlags.FxFreeSource);\n\n"
                 "                // Settings from osu-framework. With default settings there's a huge offset on rates below 1.\n"
                 "                // With these settings there's still an offset on rates below 1, but it's not as bad (just like HT in osu!).\n"
@@ -859,6 +858,7 @@ env:
                 "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);"
             )
             new_fx = (
+                "                var fxStream = BassFx.TempoCreate(Stream, BassFlags.FxFreeSource);\n"
                 "                if (fxStream == 0)\n"
                 "                {\n"
                 "                    var fxErr = Bass.LastError;\n"
@@ -886,8 +886,8 @@ env:
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoUseQuickAlgorithm, 1);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);\n"
-                )
-                "                }"
+               "                }"
+            )
             if t.count(old_fx) != 1:
                 sys.exit("PATCH FALLIDO (AudioTrack.AfterLoad)")
             t = t.replace(old_fx, new_fx)
@@ -2275,10 +2275,10 @@ jobs:
             echo "::warning::libsteam_api.so de escritorio quedo incluido en el APK" | tee -a head-build.log
           fi
           for wcode in XA4301 CA1416 NU1903 MSB3568 CS0642 CS0162 CS0659 CS0108 CS0114 CS8625 CS8765 CS1634; do
-            done
-          echo "TODAS LAS LIBRERIAS NATIVAS (ARM64 + ARM32) VERIFICADAS EN EL APK." | tee -a head-build.log
+            WCNT=$(grep -c "$wcode" head-build.log || true)
             echo "RESUMEN $wcode: $WCNT" | tee -a head-build.log
-            exit 1
+          done
+          echo "TODAS LAS LIBRERIAS NATIVAS (ARM64 + ARM32) VERIFICADAS EN EL APK." | tee -a head-build.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
