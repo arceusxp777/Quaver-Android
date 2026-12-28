@@ -8374,6 +8374,61 @@ if om_cs.is_file():
 android_input_dir = root / "Quaver.Shared" / "Input" / "Android"
 android_input_dir.mkdir(parents=True, exist_ok=True)
 (android_input_dir / "AndroidControlsManager.cs").write_text(
+    private readonly bool[] _touchLaneEdgePressed = new bool[MaxLanes];
+        private readonly bool[] _touchLaneEdgeReleased = new bool[MaxLanes];
+        private readonly bool[] _prevTouchLaneDown = new bool[MaxLanes];
+        private readonly Dictionary<int, int> _pointerToLane = new Dictionary<int, int>(MaxLanes * 2);
+
+        public bool ConsumeTouchLaneUniquePress(int lane)
+        {
+            if (lane < 0 || lane >= MaxLanes)
+                return false;
+
+            lock (_lock)
+            {
+                if (!_touchLaneEdgePressed[lane])
+                    return false;
+
+                _touchLaneEdgePressed[lane] = false;
+                return true;
+            }
+        }
+
+        public bool ConsumeTouchLaneUniqueRelease(int lane)
+        {
+            if (lane < 0 || lane >= MaxLanes)
+                return false;
+
+            lock (_lock)
+            {
+                if (!_touchLaneEdgeReleased[lane])
+                    return false;
+
+                _touchLaneEdgeReleased[lane] = false;
+                return true;
+            }
+        }
+
+        private int ResolveLaneForTouch(float vx, float vy, int keyCount)
+        {
+            if (vy < _zoneTopY || vy > _zoneBottomY || vx < _zoneLeftX - 18f || vx > _zoneRightX + 18f)
+                return -1;
+
+            var bestLane = -1;
+            var bestDist = float.MaxValue;
+            for (var l = 0; l < keyCount; l++)
+            {
+                var r = _touchLaneRects[l];
+                var dist = Math.Abs(vx - (r.X + r.Width * 0.5f));
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestLane = l;
+                }
+            }
+
+            return bestLane;
+        } 
     """using System;
 using System.Collections.Generic;
 using System.IO;
