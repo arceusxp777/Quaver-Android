@@ -768,7 +768,7 @@ env:
                 "            if (deviceBufferLength.HasValue)\n"
                 "                Bass.Configure(BassConfiguration.DeviceBufferLength, deviceBufferLength.Value);\n\n"
                 '            Logger.Debug($"BASS options: DevicePeriod = {Bass.GetConfig(BassConfiguration.DevicePeriod)}, DeviceBufferLength = {Bass.GetConfig(BassConfiguration.DeviceBufferLength)}", LogType.Runtime);'
-    )
+                )
             new_cfg = (
                 "            if (global::System.OperatingSystem.IsAndroid())\n"
                 "            {\n"
@@ -789,7 +789,6 @@ env:
                 "                    Bass.Configure(BassConfiguration.DeviceBufferLength, deviceBufferLength.Value);\n"
                 "            }\n\n"
                 '            Logger.Debug($"BASS options: DevicePeriod = {Bass.GetConfig(BassConfiguration.DevicePeriod)}, DeviceBufferLength = {Bass.GetConfig(BassConfiguration.DeviceBufferLength)}", LogType.Runtime);'
-            )
             )
             if t.count(old_cfg) != 1:
                 sys.exit("PATCH FALLIDO (AudioManager.Config)")
@@ -851,13 +850,15 @@ env:
         # K. AudioTrack (C# 8): fallback sin BassFx si TempoCreate falla y proteccion Stream == 0
         def patch_audio_track(t):
             old_fx = (
+               old_fx = (
                 "                Stream = BassFx.TempoCreate(Stream, BassFlags.FxFreeSource);\n\n"
                 "                // Settings from osu-framework. With default settings there's a huge offset on rates below 1.\n"
                 "                // With these settings there's still an offset on rates below 1, but it's not as bad (just like HT in osu!).\n"
                 "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoUseQuickAlgorithm, 1);\n"
                 "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
-                new_fx = (
-                "                var fxStream = BassFx.TempoCreate(Stream, BassFlags.FxFreeSource);\n"
+                "                Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);"
+            )
+            new_fx = (
                 "                if (fxStream == 0)\n"
                 "                {\n"
                 "                    var fxErr = Bass.LastError;\n"
@@ -885,7 +886,7 @@ env:
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoUseQuickAlgorithm, 1);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);\n"
-                "                }"
+                )
                 "                }"
             if t.count(old_fx) != 1:
                 sys.exit("PATCH FALLIDO (AudioTrack.AfterLoad)")
@@ -1781,7 +1782,6 @@ jobs:
               <PackageReference Include="SkiaSharp.NativeAssets.Android" Version="3.119.0" />
               <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.11" />
               <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.11" />
-              <ItemGroup>
               <ProjectReference Include="../Quaver.Shared/Quaver.Shared.csproj" />
               <ProjectReference Include="../Quaver.Resources/Quaver.Resources.csproj" />
               <ProjectReference Include="../Wobble/Wobble.Resources/Wobble.Resources.csproj" />
@@ -1791,6 +1791,7 @@ jobs:
               <AndroidNativeLibrary Remove="native/**/*.so" />
               <AndroidNativeLibrary Remove="**/libsteam_api.so" />
             </ItemGroup>
+          <ItemGroup Condition="Exists('native/armeabi-v7a/libbass.so')">
               <AndroidNativeLibrary Include="native/armeabi-v7a/libbass.so">
                 <Abi>armeabi-v7a</Abi>
               </AndroidNativeLibrary>
@@ -2230,6 +2231,7 @@ jobs:
       - name: Build APK multi-ABI (Release arm64-v8a + armeabi-v7a) y verificacion de binarios
         run: |
           set -euo pipefail
+          mkdir -p head-out
           : > head-build.log
           if [ -f scripts/fix_warnings.py ]; then
             echo "Aplicando scripts/fix_warnings.py..." | tee -a head-build.log
@@ -2273,7 +2275,8 @@ jobs:
             echo "::warning::libsteam_api.so de escritorio quedo incluido en el APK" | tee -a head-build.log
           fi
           for wcode in XA4301 CA1416 NU1903 MSB3568 CS0642 CS0162 CS0659 CS0108 CS0114 CS8625 CS8765 CS1634; do
-            WCNT=$(grep -c "$wcode" head-build.log || true)
+            done
+          echo "TODAS LAS LIBRERIAS NATIVAS (ARM64 + ARM32) VERIFICADAS EN EL APK." | tee -a head-build.log
             echo "RESUMEN $wcode: $WCNT" | tee -a head-build.log
             exit 1
       - uses: actions/upload-artifact@v7
