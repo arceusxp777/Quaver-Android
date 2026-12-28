@@ -205,8 +205,9 @@ env:
              '<PackageReference Include="SQLitePCLRaw.core" Version="2.1.11" />'),
             ('<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.0.6" />',
              '<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.11" />'),
-            ('<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.0.6" />',
-             ('<PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" IncludeAssets="all" />',
+           ('<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.0.6" />',
+             '<PackageReference Include="SQLitePCLRaw.provider.e_sqlite3" Version="2.1.11" />'),
+            ('<PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" IncludeAssets="all" />',
              '<PackageReference Include="SteamKit2" Version="3.5.0" />\n    <PackageReference Include="Steamworks.NET.AnyCPU" Version="2026.164.0" ExcludeAssets="native;contentFiles" />'),
         ]
         for a, b in pkg_replacements:
@@ -214,8 +215,7 @@ env:
                 sys.exit(f"PATCH FALLIDO (Quaver.Shared.csproj): no se encontro {a}")
             t = t.replace(a, b)
         qs_proj.write_text(t, encoding="utf-8")
-        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.5.0)")
-        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.4.0)")
+        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.5.0)")                                                                                                                                                                                                                                                            
 
         # C. Diagnostico persistente + eventos en vivo dentro de Wobble.Logging
         (W / "Logging" / "AndroidDiagnostics.cs").write_text('''using System;
@@ -768,6 +768,7 @@ env:
                 "            if (deviceBufferLength.HasValue)\n"
                 "                Bass.Configure(BassConfiguration.DeviceBufferLength, deviceBufferLength.Value);\n\n"
                 '            Logger.Debug($"BASS options: DevicePeriod = {Bass.GetConfig(BassConfiguration.DevicePeriod)}, DeviceBufferLength = {Bass.GetConfig(BassConfiguration.DeviceBufferLength)}", LogType.Runtime);'
+    )
             new_cfg = (
                 "            if (global::System.OperatingSystem.IsAndroid())\n"
                 "            {\n"
@@ -885,9 +886,7 @@ env:
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);\n"
                 "                }"
-            )
                 "                }"
-            )
             if t.count(old_fx) != 1:
                 sys.exit("PATCH FALLIDO (AudioTrack.AfterLoad)")
             t = t.replace(old_fx, new_fx)
@@ -1783,15 +1782,15 @@ jobs:
               <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.11" />
               <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.11" />
               <ItemGroup>
+              <ProjectReference Include="../Quaver.Shared/Quaver.Shared.csproj" />
+              <ProjectReference Include="../Quaver.Resources/Quaver.Resources.csproj" />
+              <ProjectReference Include="../Wobble/Wobble.Resources/Wobble.Resources.csproj" />
+            </ItemGroup>
+            <ItemGroup>
               <AndroidAsset Include="../Quaver.Shared/Content/**/*" Link="Content/%(RecursiveDir)%(Filename)%(Extension)" />
               <AndroidNativeLibrary Remove="native/**/*.so" />
               <AndroidNativeLibrary Remove="**/libsteam_api.so" />
             </ItemGroup>
-              <AndroidAsset Include="../Quaver.Shared/Content/**/*" Link="Assets/Content/%(RecursiveDir)%(Filename)%(Extension)" />
-              <AndroidNativeLibrary Remove="native/**/*.so" />
-              <AndroidNativeLibrary Remove="**/libsteam_api.so" />
-            </ItemGroup>
-            <ItemGroup Condition="Exists('native/armeabi-v7a/libbass.so')">
               <AndroidNativeLibrary Include="native/armeabi-v7a/libbass.so">
                 <Abi>armeabi-v7a</Abi>
               </AndroidNativeLibrary>
@@ -2226,8 +2225,11 @@ jobs:
           CSEOF
       - name: Dependencias del SDK de Android
         run: |
+          set +e
+          dotnet build android-head/QuaverAndroid.csproj -t:InstallAndroidDependencies -f net8.0-android -p:AndroidSdkDirectory="$ANDROID_HOME" -p:AcceptAndroidSDKLicenses=True < /dev/null 2>&1 | tee head-deps.log
+      - name: Build APK multi-ABI (Release arm64-v8a + armeabi-v7a) y verificacion de binarios
+        run: |
           set -euo pipefail
-          mkdir -p head-out
           : > head-build.log
           if [ -f scripts/fix_warnings.py ]; then
             echo "Aplicando scripts/fix_warnings.py..." | tee -a head-build.log
@@ -2273,12 +2275,7 @@ jobs:
           for wcode in XA4301 CA1416 NU1903 MSB3568 CS0642 CS0162 CS0659 CS0108 CS0114 CS8625 CS8765 CS1634; do
             WCNT=$(grep -c "$wcode" head-build.log || true)
             echo "RESUMEN $wcode: $WCNT" | tee -a head-build.log
-          done
-          echo "TODAS LAS LIBRERIAS NATIVAS (ARM64 + ARM32) VERIFICADAS EN EL APK." | tee -a head-build.log
-            grep -iE 'error [A-Z0-9]+:|FAILED' head-build.log | head -n 40 || true
-            tail -n 120 head-build.log
             exit 1
-          fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
