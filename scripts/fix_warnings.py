@@ -9890,6 +9890,8 @@ if al_cs.is_file():
             "using System;\nusing System.Collections.Generic;\nusing System.IO;\nusing System.Resources;\nusing System.Threading;",
             1,
         )
+        alt = alt.replace("private static Texture2D _fallbackPixel;\n\n        ", "")
+        alt = alt.replace("if (data == null || data.Length == 0) { if (_fallbackPixel == null || _fallbackPixel.IsDisposed) { _fallbackPixel = new Texture2D(GameBase.Game.GraphicsDevice, 1, 1); _fallbackPixel.SetData(new[] { Color.White }); } return _fallbackPixel; }\n            ", "")
         alt = alt.replace("if (data == null || data.Length == 0) { var fb = new Texture2D(GameBase.Game.GraphicsDevice, 1, 1); fb.SetData(new[] { Color.White }); return fb; }\n            ", "")
         old_al_methods = """        public static Texture2D LoadTexture2D(byte[] data)
         {
