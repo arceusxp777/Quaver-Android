@@ -1,4 +1,4 @@
-# Workflow de compilacion y sondas Quaver Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64 + baja RAM)
+# Workflow de compilacion y sondas Quaver Android v24 (ARM32/ARM64 + baja RAM + diagnostico en Opciones)
 name: android-probe-v24
 
 on:
@@ -1507,7 +1507,7 @@ env:
             return t
         rw(root / "Quaver.Shared" / "Assets" / "Fonts.cs", patch_fonts)
 
-        # T. SkinManager + SkinStore: evitar copia doble de EditorSkin/TP2 y vaciar cache temporal
+        # T. SkinManager + SkinStore: evitar copia doble de EditorSkin/TP2, reutilizar spritesheets y vaciar cache temporal
         def patch_skin_mgr(t):
             old_tp2 = (
                 '            if (ConfigManager.TournamentPlayer2Skin.Value == null ||\n'
@@ -1560,10 +1560,22 @@ env:
             )
             if t.count(old_end) != 1:
                 sys.exit("PATCH FALLIDO (SkinStore.ctor)")
-            return t.replace(old_end, new_end)
+            t = t.replace(old_end, new_end)
+
+            old_sp1 = '                        if (Path.GetFileNameWithoutExtension(f) == element)\n                            return [AssetLoader.LoadTexture2DFromFile(f)];'
+            new_sp1 = '                        if (Path.GetFileNameWithoutExtension(f) == element)\n                            return [global::System.OperatingSystem.IsAndroid() ? GetTextureFromCacheOr(File.ReadAllBytes(f), AssetLoader.LoadTexture2D) : AssetLoader.LoadTexture2DFromFile(f)];'
+            if t.count(old_sp1) != 1:
+                sys.exit("PATCH FALLIDO (SkinStore.LoadSpritesheet1)")
+            t = t.replace(old_sp1, new_sp1)
+
+            old_sp2 = '                return AssetLoader.SpritesheetToRegions(AssetLoader.LoadTexture2D(buffer), rows, columns);'
+            new_sp2 = '                return AssetLoader.SpritesheetToRegions(global::System.OperatingSystem.IsAndroid() ? GetTextureFromCacheOr(buffer, AssetLoader.LoadTexture2D) : AssetLoader.LoadTexture2D(buffer), rows, columns);'
+            if t.count(old_sp2) != 1:
+                sys.exit("PATCH FALLIDO (SkinStore.LoadSpritesheet2)")
+            return t.replace(old_sp2, new_sp2)
         rw(root / "Quaver.Shared" / "Skinning" / "SkinStore.cs", patch_skin_store)
 
-        # U. BackgroundManager: limitar fondos a max 960x540 en Android (sin tocar BackgroundHelper.cs)
+        # U. BackgroundManager: limitar fondos a max 960x540 en Android
         def patch_bg_mgr(t):
             old_lt = '        private static Texture2D LoadTexture(string path)'
             new_lt = (
@@ -1626,6 +1638,217 @@ env:
         rw(root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundManager.cs", patch_bg_mgr)
 
     print("PATCH COMPLETO v24 OK")
+
+  POST_PATCH_PY: |
+    import sys, pathlib
+
+    print("post_patch_ram v1")
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+
+    def rw(path, fn):
+        t = path.read_text(encoding="utf-8-sig")
+        n = fn(t)
+        if n == t:
+            sys.exit(f"POST_PATCH FALLIDO: sin cambios en {path}")
+        path.write_text(n, encoding="utf-8")
+        print("post-parcheado:", path.relative_to(root))
+
+    # 1) BackgroundHelper.cs: escalar fondos de mapas en Android a max 960x540 (despues de fix_warnings.py)
+    def patch_bh(t):
+        old_tex = (
+            '                var tex = !string.IsNullOrEmpty(path) && File.Exists(path)\n'
+            '                    ? AssetLoader.LoadTexture2DFromFile(path)\n'
+            '                    : UserInterface.MenuBackgroundRaw;'
+        )
+        new_tex = (
+            '                var tex = !string.IsNullOrEmpty(path) && File.Exists(path)\n'
+            '                    ? (global::System.OperatingSystem.IsAndroid() ? LoadScaledBackground(path) : AssetLoader.LoadTexture2DFromFile(path))\n'
+            '                    : UserInterface.MenuBackgroundRaw;'
+        )
+        if t.count(old_tex) != 1:
+            sys.exit("POST_PATCH FALLIDO (BackgroundHelper.Load)")
+        t = t.replace(old_tex, new_tex)
+
+        old_lb = '        private static Texture2D LoadBannerTexture(string path)'
+        new_lb = (
+            '        internal static Texture2D LoadScaledBackground(string path, int maxW = 960, int maxH = 540)\n'
+            '        {\n'
+            '            try\n'
+            '            {\n'
+            '                if (string.IsNullOrEmpty(path) || !File.Exists(path))\n'
+            '                    return UserInterface.MenuBackgroundRaw;\n\n'
+            '                int w = 0, h = 0;\n'
+            '                using (var codec = SKCodec.Create(path))\n'
+            '                {\n'
+            '                    if (codec == null)\n'
+            '                        return AssetLoader.LoadTexture2DFromFile(path);\n'
+            '                    w = codec.Info.Width;\n'
+            '                    h = codec.Info.Height;\n'
+            '                }\n\n'
+            '                if (w <= maxW && h <= maxH)\n'
+            '                    return AssetLoader.LoadTexture2DFromFile(path);\n\n'
+            '                var scale = Math.Min((float)maxW / w, (float)maxH / h);\n'
+            '                var tw = Math.Max(1, (int)(w * scale));\n'
+            '                var th = Math.Max(1, (int)(h * scale));\n\n'
+            '                using (var source = SKImage.FromEncodedData(path))\n'
+            '                using (var surface = SKSurface.Create(new SKImageInfo(tw, th, SKColorType.Rgba8888, SKAlphaType.Premul)))\n'
+            '                using (var paint = new SKPaint { IsAntialias = true })\n'
+            '                {\n'
+            '                    if (source == null || surface == null)\n'
+            '                        return AssetLoader.LoadTexture2DFromFile(path);\n\n'
+            '                    surface.Canvas.Clear(SKColors.Black);\n'
+            '                    surface.Canvas.DrawImage(source, new SKRect(0, 0, tw, th), new SKSamplingOptions(SKFilterMode.Linear), paint);\n'
+            '                    surface.Canvas.Flush();\n\n'
+            '                    using (var image = surface.Snapshot())\n'
+            '                    using (var data = image.Encode(SKEncodedImageFormat.Jpeg, 85))\n'
+            '                    {\n'
+            '                        if (data != null)\n'
+            '                            return AssetLoader.LoadTexture2D(data.ToArray());\n'
+            '                    }\n'
+            '                }\n'
+            '            }\n'
+            '            catch (Exception e)\n'
+            '            {\n'
+            '                Logger.Error(e, LogType.Runtime);\n'
+            '            }\n\n'
+            '            return AssetLoader.LoadTexture2DFromFile(path);\n'
+            '        }\n\n' + old_lb
+        )
+        if t.count(old_lb) != 1:
+            sys.exit("POST_PATCH FALLIDO (BackgroundHelper.LoadBannerTexture)")
+        return t.replace(old_lb, new_lb)
+
+    rw(root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundHelper.cs", patch_bh)
+
+    # 2) AndroidPlatformBridge.cs: puente para diagnostico de RAM
+    def patch_bridge(t):
+        old_end = '        public static bool ConsumeVirtualEnterFrame() =>'
+        if t.count(old_end) != 1:
+            sys.exit("POST_PATCH FALLIDO (AndroidPlatformBridge)")
+        return t.replace(
+            old_end,
+            '        public static Func<string> GetMemoryReportHandler { get; set; }\n\n' + old_end,
+        )
+
+    rw(root / "Wobble" / "Wobble" / "Platform" / "AndroidPlatformBridge.cs", patch_bridge)
+
+    # 3) MainActivity.cs: OnTrimMemory + medidor detallado de RAM
+    def patch_main_activity(t):
+        old_pause = (
+            '        protected override void OnPause()\n'
+            '        {\n'
+            '            try { base.OnPause(); } catch { }\n'
+            '        }'
+        )
+        new_pause = (
+            '        protected override void OnPause()\n'
+            '        {\n'
+            '            try { base.OnPause(); } catch { }\n'
+            '        }\n\n'
+            '        public override void OnTrimMemory(TrimMemory level)\n'
+            '        {\n'
+            '            base.OnTrimMemory(level);\n'
+            '            if (level >= TrimMemory.UiHidden)\n'
+            '                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, false);\n'
+            '            else if (level >= TrimMemory.RunningLow)\n'
+            '                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);\n'
+            '        }\n\n'
+            '        private string BuildMemoryReport()\n'
+            '        {\n'
+            '            var sb = new StringBuilder();\n'
+            '            try\n'
+            '            {\n'
+            '                var am = GetSystemService(ActivityService) as ActivityManager;\n'
+            '                var sysInfo = new ActivityManager.MemoryInfo();\n'
+            '                am?.GetMemoryInfo(sysInfo);\n\n'
+            '                var procMem = new global::Android.OS.Debug.MemoryInfo();\n'
+            '                global::Android.OS.Debug.GetMemoryInfo(procMem);\n\n'
+            '                var totalPssMb = procMem.TotalPss / 1024.0;\n'
+            '                var nativePssMb = procMem.NativePss / 1024.0;\n'
+            '                var dalvikPssMb = procMem.DalvikPss / 1024.0;\n'
+            '                var otherPssMb = procMem.OtherPss / 1024.0;\n'
+            '                var csharpMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);\n'
+            '                var nativeHeapMb = global::Android.OS.Debug.NativeHeapAllocatedSize / (1024.0 * 1024.0);\n'
+            '                var availMb = sysInfo.AvailMem / (1024.0 * 1024.0);\n'
+            '                var totalDevMb = sysInfo.TotalMem / (1024.0 * 1024.0);\n\n'
+            '                sb.AppendLine($"Arch: {(IntPtr.Size == 4 ? "ARM32" : "ARM64")} | Android {Build.VERSION.Release}");\n'
+            '                sb.AppendLine($"Total Quaver (PSS): {totalPssMb:F1} MB");\n'
+            '                sb.AppendLine($"- C# Heap (.NET): {csharpMb:F1} MB");\n'
+            '                sb.AppendLine($"- Native PSS (C++/Skia/Audio): {nativePssMb:F1} MB (Heap={nativeHeapMb:F1} MB)");\n'
+            '                sb.AppendLine($"- Other PSS (GPU/OpenGL/DLLs): {otherPssMb:F1} MB");\n'
+            '                sb.AppendLine($"- Dalvik/ART PSS (Java): {dalvikPssMb:F1} MB");\n'
+            '                sb.AppendLine($"Texturas cache: {Wobble.Managers.TextureManager.Textures.Count} | Banners: {Quaver.Shared.Graphics.Backgrounds.BackgroundHelper.MapsetBanners.Count}");\n'
+            '                sb.AppendLine($"Fuentes cargadas: {Wobble.Managers.FontManager.WobbleFonts.Count}");\n'
+            '                sb.AppendLine($"RAM libre movil: {availMb:F0} / {totalDevMb:F0} MB");\n'
+            '            }\n'
+            '            catch (Exception ex)\n'
+            '            {\n'
+            '                sb.AppendLine("Error leyendo RAM: " + ex.Message);\n'
+            '            }\n'
+            '            return sb.ToString();\n'
+            '        }'
+        )
+        if t.count(old_pause) != 1:
+            sys.exit("POST_PATCH FALLIDO (MainActivity.OnPause)")
+        t = t.replace(old_pause, new_pause)
+
+        old_haptics = '        private void InitHaptics()'
+        if t.count(old_haptics) != 1:
+            sys.exit("POST_PATCH FALLIDO (MainActivity.InitHaptics)")
+        t = t.replace(
+            old_haptics,
+            '        private void InitMemoryBridge()\n'
+            '        {\n'
+            '            AndroidPlatformBridge.GetMemoryReportHandler = BuildMemoryReport;\n'
+            '        }\n\n' + old_haptics,
+        )
+
+        old_call = '            InitHaptics();'
+        if t.count(old_call) != 1:
+            sys.exit("POST_PATCH FALLIDO (MainActivity.InitHaptics call)")
+        t = t.replace(old_call, '            InitHaptics();\n            InitMemoryBridge();')
+        return t
+
+    rw(root / "android-head" / "MainActivity.cs", patch_main_activity)
+
+    # 4) OptionsMenu.cs: boton "VER RAM" dentro de Opciones -> Android Controls
+    def patch_options(t):
+        old_sec = '                new OptionsSubcategory("Gamepad (Bluetooth / USB HID)", gamepadItems)'
+        new_sec = (
+            '                new OptionsSubcategory("Gamepad (Bluetooth / USB HID)", gamepadItems),\n'
+            '                new OptionsSubcategory("RAM & Diagnostics", new List<OptionsItem>\n'
+            '                {\n'
+            '                    new OptionsItemActionButton(containerRect, "Memory Usage Breakdown", "VER RAM", () =>\n'
+            '                    {\n'
+            '                        var report = global::Wobble.Platform.AndroidPlatformBridge.GetMemoryReportHandler?.Invoke()\n'
+            '                            ?? "Solo disponible en Android";\n'
+            '                        if (global::Wobble.Platform.AndroidPlatformBridge.ChoiceDialogHandler != null)\n'
+            '                        {\n'
+            '                            global::Wobble.Platform.AndroidPlatformBridge.ChoiceDialogHandler(\n'
+            '                                "Consumo de RAM",\n'
+            '                                report,\n'
+            '                                "Copiar",\n'
+            '                                null,\n'
+            '                                "Cerrar",\n'
+            '                                choice =>\n'
+            '                                {\n'
+            '                                    if (choice == 0)\n'
+            '                                        global::Wobble.Platform.AndroidPlatformBridge.CopyTextHandler?.Invoke(report);\n'
+            '                                });\n'
+            '                        }\n'
+            '                        else\n'
+            '                        {\n'
+            '                            NotificationManager.Show(NotificationLevel.Info, report);\n'
+            '                        }\n'
+            '                    })\n'
+            '                })'
+        )
+        if t.count(old_sec) != 1:
+            sys.exit("POST_PATCH FALLIDO (OptionsMenu)")
+        return t.replace(old_sec, new_sec)
+
+    rw(root / "Quaver.Shared" / "Screens" / "Options" / "OptionsMenu.cs", patch_options)
+    print("POST_PATCH RAM OK")
 
 jobs:
   baseline:
@@ -2039,7 +2262,7 @@ jobs:
 
           ls -lh android-head/native/arm64-v8a/ android-head/native/armeabi-v7a/
           file android-head/native/arm64-v8a/*.so android-head/native/armeabi-v7a/*.so
-      - name: Crear cabecera Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64)
+      - name: Crear cabecera Android v24 (ARM32/ARM64)
         run: |
           mkdir -p android-head/Resources/drawable android-head/Resources/mipmap-xxxhdpi
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
@@ -2122,438 +2345,24 @@ jobs:
           cat > android-head/MainActivity.cs <<'CSEOF'
           using System;
           using System.IO;
-          using System.Text;
-          using System.Threading.Tasks;
           using Android.App;
-          using Android.Content;
           using Android.Content.PM;
           using Android.OS;
           using Android.Views;
-          using Android.Widget;
           using Microsoft.Xna.Framework;
-          using Wobble.Logging;
 
           namespace QuaverAndroid
           {
-              internal static class LogHelper
-              {
-                  public static string ReadTail(string path, int maxBytes = 16384)
-                  {
-                      using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                      {
-                          if (fs.Length > maxBytes)
-                              fs.Seek(-maxBytes, SeekOrigin.End);
-                          using (var sr = new StreamReader(fs))
-                              return sr.ReadToEnd();
-                      }
-                  }
-
-                  public static string CollectAllLogs(Context ctx)
-                  {
-                      var sb = new StringBuilder();
-                      var dataDir = ctx.FilesDir.AbsolutePath;
-                      sb.AppendLine("Quaver Android | Arch=" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + " | Android " + Build.VERSION.Release + " (API " + (int)Build.VERSION.SdkInt + ")");
-                      sb.AppendLine("Dispositivo: " + Build.Manufacturer + " " + Build.Model);
-                      try
-                      {
-                          var amMem = (ActivityManager)ctx.GetSystemService(Context.ActivityService);
-                          var sysInfo = new ActivityManager.MemoryInfo();
-                          amMem?.GetMemoryInfo(sysInfo);
-
-                          var procMem = new global::Android.OS.Debug.MemoryInfo();
-                          global::Android.OS.Debug.GetMemoryInfo(procMem);
-
-                          var totalPssMb = procMem.TotalPss / 1024.0;
-                          var csharpMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
-                          var nativeMb = global::Android.OS.Debug.NativeHeapAllocatedSize / (1024.0 * 1024.0);
-                          var availMb = sysInfo.AvailMem / (1024.0 * 1024.0);
-                          var totalDevMb = sysInfo.TotalMem / (1024.0 * 1024.0);
-
-                          sb.AppendLine("=== MEMORIA DEL JUEGO ===");
-                          sb.AppendLine($"RAM total usada por Quaver: {totalPssMb:F1} MB");
-                          sb.AppendLine($"RAM de logica/datos: {csharpMb:F1} MB");
-                          sb.AppendLine($"RAM de graficos/audio/motor: {nativeMb:F1} MB");
-                          sb.AppendLine($"RAM libre en tu celular: {availMb:F0} de {totalDevMb:F0} MB");
-                      }
-                      catch (Exception ex)
-                      {
-                          sb.AppendLine("No se pudo leer la memoria: " + ex.Message);
-                      }
-                      sb.AppendLine();
-
-                      if (Build.VERSION.SdkInt >= BuildVersionCodes.R)
-                      {
-                          try
-                          {
-                              var am = (ActivityManager)ctx.GetSystemService(Context.ActivityService);
-                              var reasons = am?.GetHistoricalProcessExitReasons(ctx.PackageName, 0, 5);
-                              if (reasons != null && reasons.Count > 0)
-                              {
-                                  sb.AppendLine("=== ULTIMAS SALIDAS DEL PROCESO (Android OS) ===");
-                                  foreach (var r in reasons)
-                                      sb.AppendLine($"• Reason={r.Reason} Status={r.Status} Desc={r.Description}");
-                                  sb.AppendLine();
-                              }
-                          }
-                          catch (Exception ex)
-                          {
-                              sb.AppendLine("ExitReasons error: " + ex.Message);
-                          }
-                      }
-
-                      var crashFile = Path.Combine(dataDir, "informe-fallo.txt");
-                      if (File.Exists(crashFile))
-                      {
-                          sb.AppendLine("=== informe-fallo.txt ===");
-                          sb.AppendLine(ReadTail(crashFile));
-                          sb.AppendLine();
-                      }
-
-                      var logDir = Path.Combine(dataDir, "Logs");
-                      if (Directory.Exists(logDir))
-                      {
-                          foreach (var file in Directory.GetFiles(logDir, "*.log"))
-                          {
-                              try
-                              {
-                                  sb.AppendLine("=== " + Path.GetFileName(file) + " ===");
-                                  sb.AppendLine(ReadTail(file));
-                                  sb.AppendLine();
-                              }
-                              catch (Exception ex)
-                              {
-                                  sb.AppendLine("Error leyendo " + Path.GetFileName(file) + ": " + ex.Message);
-                              }
-                          }
-                      }
-                      else
-                      {
-                          sb.AppendLine("(Aun no existe carpeta Logs)");
-                      }
-
-                      return sb.ToString();
-                  }
-              }
-
-              // Actividad pura de Android (sin MonoGame) para garantizar interfaz y boton LOG
-              [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true,
-                  Theme = "@android:style/Theme.DeviceDefault.NoActionBar",
+              [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = true, LaunchMode = LaunchMode.SingleInstance,
+                  Theme = "@android:style/Theme.Material.NoActionBar.Fullscreen",
                   ScreenOrientation = ScreenOrientation.SensorLandscape,
-                  ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.Density | ConfigChanges.UiMode)]
-              public class BootActivity : Activity
-              {
-                  private TextView _txtOutput;
-
-                  protected override void OnCreate(Bundle bundle)
-                  {
-                      base.OnCreate(bundle);
-
-                      var root = new LinearLayout(this) { Orientation = Orientation.Vertical };
-                      root.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#0F172A"));
-                      root.SetPadding(24, 24, 24, 24);
-
-                      var title = new TextView(this)
-                      {
-                          Text = "Quaver Android (" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + ")",
-                          TextSize = 18f
-                      };
-                      title.SetTextColor(global::Android.Graphics.Color.White);
-
-                      var buttons = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-
-                      var btnStart = new Button(this) { Text = "INICIAR QUAVER" };
-                      btnStart.Click += (s, e) =>
-                      {
-                          StartActivity(new Intent(this, typeof(MainActivity)));
-                      };
-
-                      var btnLog = new Button(this) { Text = "LOG" };
-                      btnLog.Click += (s, e) => RefreshLogs();
-
-                      var btnCopy = new Button(this) { Text = "COPIAR LOG" };
-                      btnCopy.Click += (s, e) =>
-                      {
-                          var text = LogHelper.CollectAllLogs(this);
-                          _txtOutput.Text = text;
-                          var cm = (ClipboardManager)GetSystemService(ClipboardService);
-                          cm.PrimaryClip = ClipData.NewPlainText("quaver-log", text);
-                          Toast.MakeText(this, "LOG copiado", ToastLength.Short).Show();
-                      };
-
-                      buttons.AddView(btnStart);
-                      buttons.AddView(btnLog);
-                      buttons.AddView(btnCopy);
-
-                      _txtOutput = new TextView(this)
-                      {
-                          Text = "Pulsa INICIAR QUAVER para abrir el juego, o LOG para ver que paso en el ultimo intento.",
-                          TextSize = 12f
-                      };
-                      _txtOutput.SetTextColor(global::Android.Graphics.Color.ParseColor("#A7F3D0"));
-                      _txtOutput.SetTextIsSelectable(true);
-
-                      var scroll = new ScrollView(this);
-                      scroll.AddView(_txtOutput);
-
-                      root.AddView(title);
-                      root.AddView(buttons);
-                      root.AddView(scroll, new LinearLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MatchParent,
-                          ViewGroup.LayoutParams.MatchParent));
-
-                      SetContentView(root);
-                      RefreshLogs();
-                  }
-
-                  protected override void OnResume()
-                  {
-                      base.OnResume();
-                      RefreshLogs();
-                  }
-
-                  protected override void OnPause()
-                  {
-                      base.OnPause();
-                      if (_txtOutput != null)
-                          _txtOutput.Text = "";
-                  }
-
-                  private void RefreshLogs()
-                  {
-                      try
-                      {
-                          _txtOutput.Text = LogHelper.CollectAllLogs(this);
-                      }
-                      catch (Exception ex)
-                      {
-                          _txtOutput.Text = "Error leyendo logs: " + ex;
-                      }
-                  }
-              }
-
-              [Activity(Label = "Quaver", Icon = "@drawable/icon", MainLauncher = false, LaunchMode = LaunchMode.SingleInstance,
-                  Theme = "@android:style/Theme.DeviceDefault.NoActionBar",
-                  ScreenOrientation = ScreenOrientation.SensorLandscape,
-                  ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Navigation | ConfigChanges.Density | ConfigChanges.UiMode)]
+                  ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.ScreenSize)]
               public class MainActivity : AndroidGameActivity
               {
-                  private string _crashFile;
-                  private Quaver.Shared.QuaverGame _game;
-                  private FrameLayout _root;
-                  private LinearLayout _logOverlay;
-                  private TextView _logBody;
-
                   protected override void OnCreate(Bundle bundle)
                   {
                       base.OnCreate(bundle);
-                      Window?.AddFlags(WindowManagerFlags.KeepScreenOn | WindowManagerFlags.Fullscreen);
-
-                      var dataDir = FilesDir.AbsolutePath;
-                      Wobble.WobbleGame.WorkingDirectory = dataDir + "/";
-                      _crashFile = Path.Combine(dataDir, "informe-fallo.txt");
-                      HookCrashHandlers();
-
-                      _root = new FrameLayout(this);
-
-                      try
-                      {
-                          StartQuaver(dataDir + "/");
-                      }
-                      catch (Exception e)
-                      {
-                          WriteReport(e, "arranque");
-                          ShowLogPanel(true);
-                          return;
-                      }
-
-                      AddTempLogButton();
                   }
-
-                  private void StartQuaver(string workDir)
-                  {
-                      foreach (var lib in new[] { "bass", "bass_fx", "e_sqlite3", "SkiaSharp", "freetype" })
-                      {
-                          try
-                          {
-                              global::Java.Lang.JavaSystem.LoadLibrary(lib);
-                              AndroidDiagnostics.Trace("LoadLibrary OK: " + lib);
-                          }
-                          catch (Exception ex)
-                          {
-                              AndroidDiagnostics.Trace("LoadLibrary WARN " + lib + ": " + ex.Message);
-                          }
-                      }
-
-                      foreach (var asm in new[] { "Quaver.Resources", "Wobble.Resources" })
-                      {
-                          try
-                          {
-                              System.Reflection.Assembly.Load(asm);
-                              AndroidDiagnostics.Trace("Assembly.Load OK: " + asm);
-                          }
-                          catch (Exception ex)
-                          {
-                              AndroidDiagnostics.Trace("Assembly.Load WARN " + asm + ": " + ex.Message);
-                          }
-                      }
-
-                      foreach (var dir in new[] { "Songs", "Skins", "Screenshots", "Replays", "Backup", "Logs" })
-                      {
-                          try { Directory.CreateDirectory(Path.Combine(workDir, dir)); } catch { }
-                      }
-
-                      Wobble.WobbleGame.WorkingDirectory = workDir;
-                      Directory.SetCurrentDirectory(workDir);
-
-                      AndroidDiagnostics.Trace("02.Batteries_V2.Init");
-                      SQLitePCL.Batteries_V2.Init();
-
-                      AndroidDiagnostics.Trace("03.ConfigManager.Initialize");
-                      Wobble.Logging.Logger.Initialize();
-                      Quaver.Shared.Config.ConfigManager.Initialize();
-                      Quaver.Shared.Config.StructuredConfigManager.Initialize();
-
-                      System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
-                      System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
-                      System.Threading.Thread.CurrentThread.CurrentUICulture = System.Globalization.CultureInfo.InvariantCulture;
-
-                      AndroidDiagnostics.Trace("04.new QuaverGame");
-                      _game = new Quaver.Shared.QuaverGame();
-                      var view = (View)_game.Services.GetService(typeof(View));
-                      AndroidDiagnostics.Trace("05.AddGameView=" + (view != null));
-                      if (view != null)
-                      {
-                          _root.AddView(view, new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MatchParent,
-                              ViewGroup.LayoutParams.MatchParent));
-                      }
-                      SetContentView(_root);
-
-                      AndroidDiagnostics.Trace("06.game.Run()");
-                      _game.Run();
-                  }
-
-                  private void AddTempLogButton()
-                  {
-                      var btnLog = new Button(this)
-                      {
-                          Text = "LOG",
-                          Alpha = 0.85f
-                      };
-                      btnLog.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#DC2626"));
-                      btnLog.SetTextColor(global::Android.Graphics.Color.White);
-                      btnLog.Elevation = 50f;
-                      btnLog.Click += (s, e) => ShowLogPanel(true);
-
-                      var lp = new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WrapContent,
-                          ViewGroup.LayoutParams.WrapContent)
-                      {
-                          Gravity = GravityFlags.Top | GravityFlags.End,
-                          TopMargin = 60,
-                          RightMargin = 40
-                      };
-                      _root.AddView(btnLog, lp);
-                      btnLog.BringToFront();
-                  }
-
-                  private void ShowLogPanel(bool visible)
-                  {
-                      if (_logOverlay == null)
-                      {
-                          _logOverlay = new LinearLayout(this) { Orientation = Orientation.Vertical };
-                          _logOverlay.SetBackgroundColor(global::Android.Graphics.Color.ParseColor("#E60F172A"));
-                          _logOverlay.SetPadding(24, 24, 24, 24);
-                          _logOverlay.Elevation = 60f;
-
-                          var bar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-                          var btnCopy = new Button(this) { Text = "COPIAR LOG" };
-                          btnCopy.Click += (s, e) =>
-                          {
-                              var cm = (ClipboardManager)GetSystemService(ClipboardService);
-                              cm.PrimaryClip = ClipData.NewPlainText("quaver-log", _logBody.Text);
-                              Toast.MakeText(this, "LOG copiado", ToastLength.Short).Show();
-                          };
-
-                          var btnHide = new Button(this) { Text = "CERRAR" };
-                          btnHide.Click += (s, e) => _logOverlay.Visibility = ViewStates.Gone;
-
-                          bar.AddView(btnCopy);
-                          bar.AddView(btnHide);
-
-                          _logBody = new TextView(this) { TextSize = 11f };
-                          _logBody.SetTextColor(global::Android.Graphics.Color.ParseColor("#A7F3D0"));
-                          _logBody.SetTextIsSelectable(true);
-
-                          var scroll = new ScrollView(this);
-                          scroll.AddView(_logBody);
-
-                          _logOverlay.AddView(bar);
-                          _logOverlay.AddView(scroll, new LinearLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MatchParent,
-                              ViewGroup.LayoutParams.MatchParent));
-
-                          _root.AddView(_logOverlay, new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MatchParent,
-                              ViewGroup.LayoutParams.MatchParent));
-                          if (_root.ChildCount == 1)
-                              SetContentView(_root);
-                      }
-
-                      _logBody.Text = LogHelper.CollectAllLogs(this);
-                      _logOverlay.Visibility = visible ? ViewStates.Visible : ViewStates.Gone;
-                      _logOverlay.BringToFront();
-                  }
-
-                  public override void OnTrimMemory(TrimMemory level)
-                  {
-                      base.OnTrimMemory(level);
-                      if (level >= TrimMemory.UiHidden)
-                      {
-                          GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, false);
-                      }
-                      else if (level >= TrimMemory.RunningLow)
-                      {
-                          GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
-                      }
-                  }
-
-                  private void HookCrashHandlers()
-                  {
-                      AppDomain.CurrentDomain.UnhandledException += (s, e) => WriteReport(e.ExceptionObject as Exception, "AppDomain");
-                      Android.Runtime.AndroidEnvironment.UnhandledExceptionRaiser += (s, e) => WriteReport(e.Exception, "Android");
-                      TaskScheduler.UnobservedTaskException += (s, e) =>
-                      {
-                          WriteReport(e.Exception, "UnobservedTask");
-                          e.SetObserved();
-                      };
-                      AndroidDiagnostics.OnFatal += msg =>
-                      {
-                          WriteTextReport("TaskHandler/Fatal", msg);
-                          try { RunOnUiThread(() => ShowLogPanel(true)); } catch { }
-                      };
-                  }
-
-                  private void WriteTextReport(string origin, string body)
-                  {
-                      try
-                      {
-                          var sb = new StringBuilder();
-                          sb.AppendLine("Quaver Android - informe de fallo");
-                          sb.AppendLine("Origen: " + origin);
-                          sb.AppendLine("Hora UTC: " + DateTime.UtcNow.ToString("u"));
-                          sb.AppendLine("Arquitectura: " + (IntPtr.Size == 4 ? "ARM32" : "ARM64"));
-                          sb.AppendLine();
-                          sb.AppendLine(body);
-                          File.WriteAllText(_crashFile, sb.ToString());
-                      }
-                      catch
-                      {
-                      }
-                  }
-
-                  private void WriteReport(Exception ex, string origin) =>
-                      WriteTextReport(origin, ex != null ? ex.ToString() : "(sin excepcion)");
               }
           }
           CSEOF
@@ -2572,6 +2381,8 @@ jobs:
           else
             echo "AVISO: scripts/fix_warnings.py no existe, se omite." | tee -a head-build.log
           fi
+          echo "Aplicando optimizaciones seguras de RAM (post fix_warnings)..." | tee -a head-build.log
+          python3 -c "$POST_PATCH_PY" . 2>&1 | tee -a head-build.log
           echo "Restaurando dependencias..." | tee -a head-build.log
           dotnet restore android-head/QuaverAndroid.csproj 2>&1 | tee -a head-build.log
           echo "Compilando QuaverAndroid.csproj (arm64-v8a + armeabi-v7a, JIT)..." | tee -a head-build.log
