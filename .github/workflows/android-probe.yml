@@ -886,7 +886,7 @@ env:
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoUseQuickAlgorithm, 1);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoOverlapMilliseconds, 4);\n"
                 "                    Bass.ChannelSetAttribute(Stream, ChannelAttribute.TempoSequenceMilliseconds, 30);\n"
-               "                }"
+                "                }"
             )
             if t.count(old_fx) != 1:
                 sys.exit("PATCH FALLIDO (AudioTrack.AfterLoad)")
