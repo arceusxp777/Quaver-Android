@@ -849,7 +849,7 @@ env:
 
         # K. AudioTrack (C# 8): fallback sin BassFx si TempoCreate falla y proteccion Stream == 0
         def patch_audio_track(t):
-           old_fx = (
+            old_fx = (
                 "                Stream = BassFx.TempoCreate(Stream, BassFlags.FxFreeSource);\n\n"
                 "                // Settings from osu-framework. With default settings there's a huge offset on rates below 1.\n"
                 "                // With these settings there's still an offset on rates below 1, but it's not as bad (just like HT in osu!).\n"
@@ -876,7 +876,6 @@ env:
                 "                    Stream = direct;\n"
                 "                    if (direct == 0)\n"
                 "                    {\n"
-                "                        StreamLoaded = false;\n"
                 "                        global::Wobble.Logging.AndroidDiagnostics.Trace(\"Direct BASS fallback failed: \" + Bass.LastError);\n"
                 "                    }\n"
                 "                }\n"
