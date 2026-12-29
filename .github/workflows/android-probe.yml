@@ -1,4 +1,4 @@
- # Workflow de compilacion y sondas Quaver Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64 + baja RAM)
+# Workflow de compilacion y sondas Quaver Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64 + baja RAM)
 name: android-probe-v24
 
 on:
@@ -1563,28 +1563,18 @@ env:
             return t.replace(old_end, new_end)
         rw(root / "Quaver.Shared" / "Skinning" / "SkinStore.cs", patch_skin_store)
 
-        # U. BackgroundHelper + BackgroundManager: limitar fondos de mapas a max 960x540 en Android
-        def patch_bg_helper(t):
-            old_bg = '                var tex = File.Exists(path) ? AssetLoader.LoadTexture2DFromFile(path) : UserInterface.MenuBackgroundRaw;'
-            new_bg = (
-                '                var tex = File.Exists(path)\n'
-                '                    ? (global::System.OperatingSystem.IsAndroid() ? LoadScaledBackground(path) : AssetLoader.LoadTexture2DFromFile(path))\n'
-                '                    : UserInterface.MenuBackgroundRaw;'
-            )
-            if t.count(old_bg) != 1:
-                sys.exit("PATCH FALLIDO (BackgroundHelper.Load)")
-            t = t.replace(old_bg, new_bg)
-
-            old_lb = '        private static Texture2D LoadBannerTexture(string path)'
-            new_lb = (
-                '        internal static Texture2D LoadScaledBackground(string path, int maxW = 960, int maxH = 540)\n'
+        # U. BackgroundManager: limitar fondos a max 960x540 en Android (sin tocar BackgroundHelper.cs)
+        def patch_bg_mgr(t):
+            old_lt = '        private static Texture2D LoadTexture(string path)'
+            new_lt = (
+                '        private static Texture2D LoadScaledBackground(string path, int maxW = 960, int maxH = 540)\n'
                 '        {\n'
                 '            try\n'
                 '            {\n'
-                '                if (!File.Exists(path))\n'
-                '                    return UserInterface.MenuBackgroundRaw;\n\n'
+                '                if (string.IsNullOrEmpty(path) || !global::System.IO.File.Exists(path))\n'
+                '                    return UserInterface.MenuBackground;\n\n'
                 '                int w = 0, h = 0;\n'
-                '                using (var codec = SKCodec.Create(path))\n'
+                '                using (var codec = global::SkiaSharp.SKCodec.Create(path))\n'
                 '                {\n'
                 '                    if (codec == null)\n'
                 '                        return AssetLoader.LoadTexture2DFromFile(path);\n'
@@ -1596,17 +1586,17 @@ env:
                 '                var scale = Math.Min((float)maxW / w, (float)maxH / h);\n'
                 '                var tw = Math.Max(1, (int)(w * scale));\n'
                 '                var th = Math.Max(1, (int)(h * scale));\n\n'
-                '                using (var source = SKImage.FromEncodedData(path))\n'
-                '                using (var surface = SKSurface.Create(new SKImageInfo(tw, th, SKColorType.Rgba8888, SKAlphaType.Premul)))\n'
-                '                using (var paint = new SKPaint { IsAntialias = true })\n'
+                '                using (var source = global::SkiaSharp.SKImage.FromEncodedData(path))\n'
+                '                using (var surface = global::SkiaSharp.SKSurface.Create(new global::SkiaSharp.SKImageInfo(tw, th, global::SkiaSharp.SKColorType.Rgba8888, global::SkiaSharp.SKAlphaType.Premul)))\n'
+                '                using (var paint = new global::SkiaSharp.SKPaint { IsAntialias = true })\n'
                 '                {\n'
                 '                    if (source == null || surface == null)\n'
                 '                        return AssetLoader.LoadTexture2DFromFile(path);\n\n'
-                '                    surface.Canvas.Clear(SKColors.Black);\n'
-                '                    surface.Canvas.DrawImage(source, new SKRect(0, 0, tw, th), new SKSamplingOptions(SKFilterMode.Linear), paint);\n'
+                '                    surface.Canvas.Clear(global::SkiaSharp.SKColors.Black);\n'
+                '                    surface.Canvas.DrawImage(source, new global::SkiaSharp.SKRect(0, 0, tw, th), new global::SkiaSharp.SKSamplingOptions(global::SkiaSharp.SKFilterMode.Linear), paint);\n'
                 '                    surface.Canvas.Flush();\n\n'
                 '                    using (var image = surface.Snapshot())\n'
-                '                    using (var data = image.Encode(SKEncodedImageFormat.Jpeg, 85))\n'
+                '                    using (var data = image.Encode(global::SkiaSharp.SKEncodedImageFormat.Jpeg, 85))\n'
                 '                    {\n'
                 '                        if (data != null)\n'
                 '                            return AssetLoader.LoadTexture2D(data.ToArray());\n'
@@ -1615,26 +1605,25 @@ env:
                 '            }\n'
                 '            catch (Exception e)\n'
                 '            {\n'
-                '                Logger.Error(e, LogType.Runtime);\n'
+                '                global::Wobble.Logging.Logger.Error(e, global::Wobble.Logging.LogType.Runtime);\n'
                 '            }\n\n'
                 '            return AssetLoader.LoadTexture2DFromFile(path);\n'
-                '        }\n\n' + old_lb
+                '        }\n\n' + old_lt
             )
-            if t.count(old_lb) != 1:
-                sys.exit("PATCH FALLIDO (BackgroundHelper.LoadBannerTexture)")
-            t = t.replace(old_lb, new_lb)
-            return t
-        rw(root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundHelper.cs", patch_bg_helper)
+            if t.count(old_lt) != 1:
+                sys.exit("PATCH FALLIDO (BackgroundManager.LoadTexture)")
+            t = t.replace(old_lt, new_lt)
 
-        rw(
-            root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundManager.cs",
-            lambda t: t.replace(
-                "                newBackground = AssetLoader.LoadTexture2DFromFile(path);",
-                "                newBackground = global::System.OperatingSystem.IsAndroid()\n"
-                "                    ? BackgroundHelper.LoadScaledBackground(path)\n"
-                "                    : AssetLoader.LoadTexture2DFromFile(path);",
-            ),
-        )
+            old_call = '                newBackground = AssetLoader.LoadTexture2DFromFile(path);'
+            new_call = (
+                '                newBackground = global::System.OperatingSystem.IsAndroid()\n'
+                '                    ? LoadScaledBackground(path)\n'
+                '                    : AssetLoader.LoadTexture2DFromFile(path);'
+            )
+            if t.count(old_call) != 1:
+                sys.exit("PATCH FALLIDO (BackgroundManager.Call)")
+            return t.replace(old_call, new_call)
+        rw(root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundManager.cs", patch_bg_mgr)
 
     print("PATCH COMPLETO v24 OK")
 
@@ -2632,4 +2621,3 @@ jobs:
             head-deps.log
             head-build.log
             head-out/*.apk
-
