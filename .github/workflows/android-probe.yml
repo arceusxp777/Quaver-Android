@@ -1330,6 +1330,312 @@ env:
             ),
         )
 
+        # S. Fonts.cs: reducir de 7 stores a 2 y omitir NotoColorEmoji en Android (ahorra >100 MB)
+        def patch_fonts(t):
+            old_load = (
+                '            // Load fallback fonts or fonts that are used across multiple WobbleFonts\n'
+                '            var emojiFont =\n'
+                '                GameBase.Game.Resources.Get($@"{Folder}/NotoColorEmoji/NotoColorEmoji.ttf");\n\n'
+                '            var notoCjkFont = new WobbleFontFace(\n'
+                '                GameBase.Game.Resources.Get($@"{Folder}/NotoCJK/NotoSansCJK-VF.ttf.ttc"),\n'
+                '                index: QuaverLocalization.GetNotoCjkFaceIndex(ConfigManager.Language.Value),\n'
+                '                weight: NotoCjkWeight);\n\n'
+                '            var interFont = GameBase.Game.Resources.Get($"{Folder}/Inter/{Inter}.ttf");\n\n'
+                '            Dictionary<string, WobbleFontFace> CreateFallbacks() =>\n'
+                '                new Dictionary<string, WobbleFontFace>\n'
+                '                {\n'
+                '                    { Emoji, new WobbleFontFace(emojiFont) },\n'
+                '                    { Cjk, notoCjkFont }\n'
+                '                };\n\n'
+                '            void CacheFont(string name, WobbleFontStore font)\n'
+                '            {\n'
+                '                if (FontManager.WobbleFonts.ContainsKey(name))\n'
+                '                    return;\n\n'
+                '                FontManager.CacheWobbleFont(name, font);\n'
+                '            }\n\n'
+                '            void CacheInterFont(string name, int weight)\n'
+                '            {\n'
+                '                CacheFont(name, new WobbleFontStore(InterDefaultSize,\n'
+                '                    new WobbleFontFace(interFont, weight: weight,\n'
+                '                        enableTabularNumbers: true),\n'
+                '                    implicitFontSizeReduction: InterImplicitFontSizeReduction,\n'
+                '                    addedFonts: CreateFallbacks()));\n'
+                '            }\n\n'
+                '            CacheInterFont(InterRegular, FontWeight.Regular);\n'
+                '            CacheInterFont(InterMedium, FontWeight.Medium);\n'
+                '            CacheInterFont(InterSemiBold, FontWeight.SemiBold);\n'
+                '            CacheInterFont(InterBold, FontWeight.Bold);\n'
+                '            CacheInterFont(InterLight, FontWeight.Light);\n'
+                '            CacheInterFont(InterHeavy, FontWeight.ExtraBold);\n'
+                '            CacheInterFont(InterBlack, FontWeight.Black);'
+            )
+            new_load = (
+                '            var isAndroid = global::System.OperatingSystem.IsAndroid();\n'
+                '            var emojiFont = isAndroid\n'
+                '                ? null\n'
+                '                : GameBase.Game.Resources.Get($@"{Folder}/NotoColorEmoji/NotoColorEmoji.ttf");\n\n'
+                '            var notoCjkBytes = GameBase.Game.Resources.Get($@"{Folder}/NotoCJK/NotoSansCJK-VF.ttf.ttc");\n'
+                '            var notoCjkFont = new WobbleFontFace(\n'
+                '                notoCjkBytes,\n'
+                '                index: QuaverLocalization.GetNotoCjkFaceIndex(ConfigManager.Language.Value),\n'
+                '                weight: NotoCjkWeight);\n\n'
+                '            var interFont = GameBase.Game.Resources.Get($"{Folder}/Inter/{Inter}.ttf");\n\n'
+                '            Dictionary<string, WobbleFontFace> CreateFallbacks() =>\n'
+                '                isAndroid\n'
+                '                    ? new Dictionary<string, WobbleFontFace> { { Cjk, notoCjkFont } }\n'
+                '                    : new Dictionary<string, WobbleFontFace>\n'
+                '                    {\n'
+                '                        { Emoji, new WobbleFontFace(emojiFont) },\n'
+                '                        { Cjk, notoCjkFont }\n'
+                '                    };\n\n'
+                '            void CacheFont(string name, WobbleFontStore font)\n'
+                '            {\n'
+                '                if (FontManager.WobbleFonts.ContainsKey(name))\n'
+                '                    return;\n\n'
+                '                FontManager.CacheWobbleFont(name, font);\n'
+                '            }\n\n'
+                '            void CacheInterFont(string name, int weight)\n'
+                '            {\n'
+                '                CacheFont(name, new WobbleFontStore(InterDefaultSize,\n'
+                '                    new WobbleFontFace(interFont, weight: weight,\n'
+                '                        enableTabularNumbers: true),\n'
+                '                    implicitFontSizeReduction: InterImplicitFontSizeReduction,\n'
+                '                    addedFonts: CreateFallbacks()));\n'
+                '            }\n\n'
+                '            if (isAndroid)\n'
+                '            {\n'
+                '                CacheInterFont(InterRegular, FontWeight.Regular);\n'
+                '                CacheInterFont(InterBold, FontWeight.Bold);\n'
+                '                var regularStore = FontManager.GetWobbleFont(InterRegular);\n'
+                '                var boldStore = FontManager.GetWobbleFont(InterBold);\n'
+                '                CacheFont(InterLight, regularStore);\n'
+                '                CacheFont(InterMedium, regularStore);\n'
+                '                CacheFont(InterSemiBold, boldStore);\n'
+                '                CacheFont(InterHeavy, boldStore);\n'
+                '                CacheFont(InterBlack, boldStore);\n'
+                '            }\n'
+                '            else\n'
+                '            {\n'
+                '                CacheInterFont(InterRegular, FontWeight.Regular);\n'
+                '                CacheInterFont(InterMedium, FontWeight.Medium);\n'
+                '                CacheInterFont(InterSemiBold, FontWeight.SemiBold);\n'
+                '                CacheInterFont(InterBold, FontWeight.Bold);\n'
+                '                CacheInterFont(InterLight, FontWeight.Light);\n'
+                '                CacheInterFont(InterHeavy, FontWeight.ExtraBold);\n'
+                '                CacheInterFont(InterBlack, FontWeight.Black);\n'
+                '            }'
+            )
+            if t.count(old_load) != 1:
+                sys.exit("PATCH FALLIDO (Fonts.LoadWobbleFonts)")
+            t = t.replace(old_load, new_load)
+
+            old_copy = (
+                '            // Copy over\n'
+                '            File.WriteAllBytes($"{dir}/inter.ttf", interFont);\n'
+                '            File.WriteAllBytes($"{dir}/noto-sans-cjk.ttc",\n'
+                '                GameBase.Game.Resources.Get($@"{Folder}/NotoCJK/NotoSansCJK-VF.ttf.ttc"));\n'
+                '            File.WriteAllBytes($"{dir}/lato-black.ttf", interFont);'
+            )
+            new_copy = (
+                '            if (!File.Exists($"{dir}/inter.ttf"))\n'
+                '                File.WriteAllBytes($"{dir}/inter.ttf", interFont);\n'
+                '            if (!File.Exists($"{dir}/noto-sans-cjk.ttc"))\n'
+                '                File.WriteAllBytes($"{dir}/noto-sans-cjk.ttc", notoCjkBytes);\n'
+                '            if (!File.Exists($"{dir}/lato-black.ttf"))\n'
+                '                File.WriteAllBytes($"{dir}/lato-black.ttf", interFont);'
+            )
+            if t.count(old_copy) != 1:
+                sys.exit("PATCH FALLIDO (Fonts.Copy)")
+            t = t.replace(old_copy, new_copy)
+
+            old_reload = (
+                '            ReloadInterFont(InterRegular, FontWeight.Regular, interFont, fallbacks);\n'
+                '            ReloadInterFont(InterMedium, FontWeight.Medium, interFont, fallbacks);\n'
+                '            ReloadInterFont(InterSemiBold, FontWeight.SemiBold, interFont, fallbacks);\n'
+                '            ReloadInterFont(InterBold, FontWeight.Bold, interFont, fallbacks);\n'
+                '            ReloadInterFont(InterLight, FontWeight.Light, interFont, fallbacks);\n'
+                '            ReloadInterFont(InterHeavy, FontWeight.ExtraBold, interFont, fallbacks);\n'
+                '            ReloadInterFont(InterBlack, FontWeight.Black, interFont, fallbacks);'
+            )
+            new_reload = (
+                '            if (global::System.OperatingSystem.IsAndroid())\n'
+                '            {\n'
+                '                ReloadInterFont(InterRegular, FontWeight.Regular, interFont, fallbacks);\n'
+                '                ReloadInterFont(InterBold, FontWeight.Bold, interFont, fallbacks);\n'
+                '                return;\n'
+                '            }\n\n' + old_reload
+            )
+            if t.count(old_reload) != 1:
+                sys.exit("PATCH FALLIDO (Fonts.Reload)")
+            t = t.replace(old_reload, new_reload)
+
+            old_cf = (
+                '        private static Dictionary<string, WobbleFontFace> CreateFallbacks(string cultureName)\n'
+                '        {\n'
+                '            var emojiFont = GameBase.Game.Resources.Get($@"{Folder}/NotoColorEmoji/NotoColorEmoji.ttf");\n'
+                '            var notoCjkFont = new WobbleFontFace(\n'
+                '                GameBase.Game.Resources.Get($@"{Folder}/NotoCJK/NotoSansCJK-VF.ttf.ttc"),\n'
+                '                index: QuaverLocalization.GetNotoCjkFaceIndex(cultureName),\n'
+                '                weight: NotoCjkWeight);\n\n'
+                '            return new Dictionary<string, WobbleFontFace>\n'
+                '            {\n'
+                '                { Emoji, new WobbleFontFace(emojiFont) },\n'
+                '                { Cjk, notoCjkFont }\n'
+                '            };\n'
+                '        }'
+            )
+            new_cf = (
+                '        private static Dictionary<string, WobbleFontFace> CreateFallbacks(string cultureName)\n'
+                '        {\n'
+                '            var notoCjkFont = new WobbleFontFace(\n'
+                '                GameBase.Game.Resources.Get($@"{Folder}/NotoCJK/NotoSansCJK-VF.ttf.ttc"),\n'
+                '                index: QuaverLocalization.GetNotoCjkFaceIndex(cultureName),\n'
+                '                weight: NotoCjkWeight);\n\n'
+                '            if (global::System.OperatingSystem.IsAndroid())\n'
+                '                return new Dictionary<string, WobbleFontFace> { { Cjk, notoCjkFont } };\n\n'
+                '            var emojiFont = GameBase.Game.Resources.Get($@"{Folder}/NotoColorEmoji/NotoColorEmoji.ttf");\n'
+                '            return new Dictionary<string, WobbleFontFace>\n'
+                '            {\n'
+                '                { Emoji, new WobbleFontFace(emojiFont) },\n'
+                '                { Cjk, notoCjkFont }\n'
+                '            };\n'
+                '        }'
+            )
+            if t.count(old_cf) != 1:
+                sys.exit("PATCH FALLIDO (Fonts.CreateFallbacks)")
+            t = t.replace(old_cf, new_cf)
+            return t
+        rw(root / "Quaver.Shared" / "Assets" / "Fonts.cs", patch_fonts)
+
+        # T. SkinManager + SkinStore: evitar copia doble de EditorSkin/TP2 y vaciar cache temporal
+        def patch_skin_mgr(t):
+            old_tp2 = (
+                '            if (ConfigManager.TournamentPlayer2Skin.Value == null ||\n'
+                '                ConfigManager.TournamentPlayer2Skin.Value == ConfigManager.Skin.Value)'
+            )
+            new_tp2 = (
+                '            if (global::System.OperatingSystem.IsAndroid())\n'
+                '            {\n'
+                '                TournamentPlayer2Skin = Skin;\n'
+                '                EditorSkin = Skin;\n'
+                '                return;\n'
+                '            }\n\n' + old_tp2
+            )
+            if t.count(old_tp2) != 1:
+                sys.exit("PATCH FALLIDO (SkinManager.Load)")
+            t = t.replace(old_tp2, new_tp2)
+
+            old_ed = (
+                '        public static void LoadEditorSkin()\n'
+                '        {\n'
+                '            var isSameDefaultSkin = ConfigManager.DefaultSkin.Value == ConfigManager.DefaultEditorSkin.Value;'
+            )
+            new_ed = (
+                '        public static void LoadEditorSkin()\n'
+                '        {\n'
+                '            if (global::System.OperatingSystem.IsAndroid() && Skin != null)\n'
+                '            {\n'
+                '                EditorSkin = Skin;\n'
+                '                return;\n'
+                '            }\n\n'
+                '            var isSameDefaultSkin = ConfigManager.DefaultSkin.Value == ConfigManager.DefaultEditorSkin.Value;'
+            )
+            if t.count(old_ed) != 1:
+                sys.exit("PATCH FALLIDO (SkinManager.LoadEditorSkin)")
+            t = t.replace(old_ed, new_ed)
+            return t
+        rw(root / "Quaver.Shared" / "Skinning" / "SkinManager.cs", patch_skin_mgr)
+
+        def patch_skin_store(t):
+            old_end = (
+                '            Logger.Important($"skin loading times:\\n" +\n'
+                '                $"total: {(double)totalSW.ElapsedTicks / Stopwatch.Frequency * 1000d:0.00} [{_cacheCount}]\\n" + keyTimeString,\n'
+                '                LogType.Runtime\n'
+                '            );'
+            )
+            new_end = (
+                old_end + '\n\n'
+                '            if (global::System.OperatingSystem.IsAndroid())\n'
+                '                _textureCache.Clear();'
+            )
+            if t.count(old_end) != 1:
+                sys.exit("PATCH FALLIDO (SkinStore.ctor)")
+            return t.replace(old_end, new_end)
+        rw(root / "Quaver.Shared" / "Skinning" / "SkinStore.cs", patch_skin_store)
+
+        # U. BackgroundHelper + BackgroundManager: limitar fondos de mapas a max 960x540 en Android
+        def patch_bg_helper(t):
+            old_bg = '                var tex = File.Exists(path) ? AssetLoader.LoadTexture2DFromFile(path) : UserInterface.MenuBackgroundRaw;'
+            new_bg = (
+                '                var tex = File.Exists(path)\n'
+                '                    ? (global::System.OperatingSystem.IsAndroid() ? LoadScaledBackground(path) : AssetLoader.LoadTexture2DFromFile(path))\n'
+                '                    : UserInterface.MenuBackgroundRaw;'
+            )
+            if t.count(old_bg) != 1:
+                sys.exit("PATCH FALLIDO (BackgroundHelper.Load)")
+            t = t.replace(old_bg, new_bg)
+
+            old_lb = '        private static Texture2D LoadBannerTexture(string path)'
+            new_lb = (
+                '        internal static Texture2D LoadScaledBackground(string path, int maxW = 960, int maxH = 540)\n'
+                '        {\n'
+                '            try\n'
+                '            {\n'
+                '                if (!File.Exists(path))\n'
+                '                    return UserInterface.MenuBackgroundRaw;\n\n'
+                '                int w = 0, h = 0;\n'
+                '                using (var codec = SKCodec.Create(path))\n'
+                '                {\n'
+                '                    if (codec == null)\n'
+                '                        return AssetLoader.LoadTexture2DFromFile(path);\n'
+                '                    w = codec.Info.Width;\n'
+                '                    h = codec.Info.Height;\n'
+                '                }\n\n'
+                '                if (w <= maxW && h <= maxH)\n'
+                '                    return AssetLoader.LoadTexture2DFromFile(path);\n\n'
+                '                var scale = Math.Min((float)maxW / w, (float)maxH / h);\n'
+                '                var tw = Math.Max(1, (int)(w * scale));\n'
+                '                var th = Math.Max(1, (int)(h * scale));\n\n'
+                '                using (var source = SKImage.FromEncodedData(path))\n'
+                '                using (var surface = SKSurface.Create(new SKImageInfo(tw, th, SKColorType.Rgba8888, SKAlphaType.Premul)))\n'
+                '                using (var paint = new SKPaint { IsAntialias = true })\n'
+                '                {\n'
+                '                    if (source == null || surface == null)\n'
+                '                        return AssetLoader.LoadTexture2DFromFile(path);\n\n'
+                '                    surface.Canvas.Clear(SKColors.Black);\n'
+                '                    surface.Canvas.DrawImage(source, new SKRect(0, 0, tw, th), new SKSamplingOptions(SKFilterMode.Linear), paint);\n'
+                '                    surface.Canvas.Flush();\n\n'
+                '                    using (var image = surface.Snapshot())\n'
+                '                    using (var data = image.Encode(SKEncodedImageFormat.Jpeg, 85))\n'
+                '                    {\n'
+                '                        if (data != null)\n'
+                '                            return AssetLoader.LoadTexture2D(data.ToArray());\n'
+                '                    }\n'
+                '                }\n'
+                '            }\n'
+                '            catch (Exception e)\n'
+                '            {\n'
+                '                Logger.Error(e, LogType.Runtime);\n'
+                '            }\n\n'
+                '            return AssetLoader.LoadTexture2DFromFile(path);\n'
+                '        }\n\n' + old_lb
+            )
+            if t.count(old_lb) != 1:
+                sys.exit("PATCH FALLIDO (BackgroundHelper.LoadBannerTexture)")
+            t = t.replace(old_lb, new_lb)
+            return t
+        rw(root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundHelper.cs", patch_bg_helper)
+
+        rw(
+            root / "Quaver.Shared" / "Graphics" / "Backgrounds" / "BackgroundManager.cs",
+            lambda t: t.replace(
+                "                newBackground = AssetLoader.LoadTexture2DFromFile(path);",
+                "                newBackground = global::System.OperatingSystem.IsAndroid()\n"
+                "                    ? BackgroundHelper.LoadScaledBackground(path)\n"
+                "                    : AssetLoader.LoadTexture2DFromFile(path);",
+            ),
+        )
+
     print("PATCH COMPLETO v24 OK")
 
 jobs:
@@ -1750,7 +2056,7 @@ jobs:
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/mipmap-xxxhdpi/icon.png
 
-          printf 'MONO_GC_PARAMS=major=marksweep-conc,nursery-size=8m,soft-heap-limit=192m\n' > android-head/Environment.txt
+          printf 'MONO_GC_PARAMS=major=marksweep-conc,nursery-size=4m,soft-heap-limit=160m\n' > android-head/Environment.txt
 
           cat > android-head/QuaverAndroid.csproj <<'XMLEOF'
           <Project Sdk="Microsoft.NET.Sdk">
@@ -2155,8 +2461,8 @@ jobs:
                           ViewGroup.LayoutParams.WrapContent)
                       {
                           Gravity = GravityFlags.Top | GravityFlags.End,
-                          TopMargin = 20,
-                          RightMargin = 20
+                          TopMargin = 60,
+                          RightMargin = 40
                       };
                       _root.AddView(btnLog, lp);
                       btnLog.BringToFront();
@@ -2326,3 +2632,4 @@ jobs:
             head-deps.log
             head-build.log
             head-out/*.apk
+
