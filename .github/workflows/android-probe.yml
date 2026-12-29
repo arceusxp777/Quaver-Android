@@ -1,4 +1,4 @@
-# Workflow de compilacion y sondas Quaver Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64 + baja RAM)
+ # Workflow de compilacion y sondas Quaver Android v24 (BootActivity + boton temporal LOG + ARM32/ARM64 + baja RAM)
 name: android-probe-v24
 
 on:
@@ -215,7 +215,7 @@ env:
                 sys.exit(f"PATCH FALLIDO (Quaver.Shared.csproj): no se encontro {a}")
             t = t.replace(a, b)
         qs_proj.write_text(t, encoding="utf-8")
-        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.5.0)")                                                                                                                                                                                                                                                            
+        print("android: Quaver.Shared.csproj actualizado (incluye SteamKit2 3.5.0)")
 
         # C. Diagnostico persistente + eventos en vivo dentro de Wobble.Logging
         (W / "Logging" / "AndroidDiagnostics.cs").write_text('''using System;
@@ -1000,7 +1000,7 @@ env:
             ),
         )
 
-        # P. QuaverGame: Resolucion/Orientacion real Android + tope de BackBuffer para ahorrar RAM
+        # P. QuaverGame: Resolucion/Orientacion real Android + tope de BackBuffer 720p para ahorrar RAM
         def patch_quavergame(t):
             old_init = (
                 "            Graphics.IsFullScreen = ConfigManager.WindowFullScreen.Value;\n"
@@ -1024,8 +1024,8 @@ env:
                 "                {\n"
                 "                    var bw = Math.Max(cw, ch);\n"
                 "                    var bh = Math.Min(cw, ch);\n"
-                "                    var maxW = IntPtr.Size == 4 ? 1280 : 1920;\n"
-                "                    var maxH = IntPtr.Size == 4 ? 720 : 1080;\n"
+                "                    var maxW = 1280;\n"
+                "                    var maxH = 720;\n"
                 "                    if (bw > maxW || bh > maxH)\n"
                 "                    {\n"
                 "                        var sc = Math.Min((float)maxW / bw, (float)maxH / bh);\n"
@@ -1750,6 +1750,8 @@ jobs:
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/drawable/icon.png
           cp Quaver.Resources/Quaver.Resources/Icons/quaver-logo.png android-head/Resources/mipmap-xxxhdpi/icon.png
 
+          printf 'MONO_GC_PARAMS=major=marksweep-conc,nursery-size=8m,soft-heap-limit=192m\n' > android-head/Environment.txt
+
           cat > android-head/QuaverAndroid.csproj <<'XMLEOF'
           <Project Sdk="Microsoft.NET.Sdk">
             <PropertyGroup>
@@ -1786,6 +1788,7 @@ jobs:
               <ProjectReference Include="../Wobble/Wobble.Resources/Wobble.Resources.csproj" />
             </ItemGroup>
             <ItemGroup>
+              <AndroidEnvironment Include="Environment.txt" />
               <AndroidAsset Include="../Quaver.Shared/Content/**/*" Link="Content/%(RecursiveDir)%(Filename)%(Extension)" />
               <AndroidNativeLibrary Remove="native/**/*.so" />
               <AndroidNativeLibrary Remove="**/libsteam_api.so" />
@@ -1856,6 +1859,31 @@ jobs:
                       var dataDir = ctx.FilesDir.AbsolutePath;
                       sb.AppendLine("Quaver Android | Arch=" + (IntPtr.Size == 4 ? "ARM32" : "ARM64") + " | Android " + Build.VERSION.Release + " (API " + (int)Build.VERSION.SdkInt + ")");
                       sb.AppendLine("Dispositivo: " + Build.Manufacturer + " " + Build.Model);
+                      try
+                      {
+                          var amMem = (ActivityManager)ctx.GetSystemService(Context.ActivityService);
+                          var sysInfo = new ActivityManager.MemoryInfo();
+                          amMem?.GetMemoryInfo(sysInfo);
+
+                          var procMem = new global::Android.OS.Debug.MemoryInfo();
+                          global::Android.OS.Debug.GetMemoryInfo(procMem);
+
+                          var totalPssMb = procMem.TotalPss / 1024.0;
+                          var csharpMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+                          var nativeMb = global::Android.OS.Debug.NativeHeapAllocatedSize / (1024.0 * 1024.0);
+                          var availMb = sysInfo.AvailMem / (1024.0 * 1024.0);
+                          var totalDevMb = sysInfo.TotalMem / (1024.0 * 1024.0);
+
+                          sb.AppendLine("=== MEMORIA DEL JUEGO ===");
+                          sb.AppendLine($"RAM total usada por Quaver: {totalPssMb:F1} MB");
+                          sb.AppendLine($"RAM de logica/datos: {csharpMb:F1} MB");
+                          sb.AppendLine($"RAM de graficos/audio/motor: {nativeMb:F1} MB");
+                          sb.AppendLine($"RAM libre en tu celular: {availMb:F0} de {totalDevMb:F0} MB");
+                      }
+                      catch (Exception ex)
+                      {
+                          sb.AppendLine("No se pudo leer la memoria: " + ex.Message);
+                      }
                       sb.AppendLine();
 
                       if (Build.VERSION.SdkInt >= BuildVersionCodes.R)
@@ -1986,6 +2014,13 @@ jobs:
                   {
                       base.OnResume();
                       RefreshLogs();
+                  }
+
+                  protected override void OnPause()
+                  {
+                      base.OnPause();
+                      if (_txtOutput != null)
+                          _txtOutput.Text = "";
                   }
 
                   private void RefreshLogs()
@@ -2178,7 +2213,11 @@ jobs:
                   public override void OnTrimMemory(TrimMemory level)
                   {
                       base.OnTrimMemory(level);
-                      if (level >= TrimMemory.RunningLow)
+                      if (level >= TrimMemory.UiHidden)
+                      {
+                          GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, false);
+                      }
+                      else if (level >= TrimMemory.RunningLow)
                       {
                           GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
                       }
